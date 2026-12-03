@@ -152,3 +152,13 @@ describe("handoff text", () => {
     expect(text).toContain("$240/night (as of 2026-11-01, may be stale)");
   });
 });
+
+describe("server key", () => {
+  it("accepts base64 keys and long passphrases, and rejects short ones", async () => {
+    const { parseKey } = await import("../src/index.js");
+    const b64 = randomBytes(32).toString("base64");
+    expect(parseKey(b64)).toEqual(Buffer.from(b64, "base64"));
+    expect(parseKey("correct horse battery staple, but much longer!")).toHaveLength(32);
+    expect(() => parseKey("too short")).toThrow();
+  });
+});

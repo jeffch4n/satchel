@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 
 /**
  * Where an agent's credential points. Everything the server needs to reach
@@ -27,11 +27,17 @@ export class InvalidCredentialError extends Error {
   }
 }
 
-/** The server key: 32 bytes, given as base64 (SATCHEL_SECRET). */
+/**
+ * The server key from SATCHEL_SECRET: either 32 bytes as base64, or any
+ * passphrase of at least 32 characters (hashed to 32 bytes with SHA-256), so a
+ * password manager's generated password works without a terminal.
+ */
 export function parseKey(secret: string | undefined): Buffer {
-  const key = Buffer.from(secret ?? "", "base64");
-  if (key.length !== 32) throw new Error("SATCHEL_SECRET must be 32 bytes, base64-encoded");
-  return key;
+  const value = (secret ?? "").trim();
+  const raw = Buffer.from(value, "base64");
+  if (raw.length === 32 && /^[A-Za-z0-9+/]{43}=$/.test(value)) return raw;
+  if (value.length >= 32) return createHash("sha256").update(value, "utf8").digest();
+  throw new Error("SATCHEL_SECRET must be 32 bytes in base64, or a random passphrase of at least 32 characters");
 }
 
 /** Seal any JSON value with AES-256-GCM under `prefix`. Output is URL-safe. */
