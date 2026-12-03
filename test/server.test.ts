@@ -1,0 +1,154 @@
+import { randomBytes } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  FakeSheetsClient,
+  handleMcpRequest,
+  handoffText,
+  openCredential,
+  Satchel,
+  sealCredential,
+  SheetsAdapter,
+  USER,
+  type HandlerDeps,
+  type ThreadRecord,
+} from "../src/index.js";
+
+const key = randomBytes(32);
+
+/** One user's Google Sheet (faked), reachable through the stateless handler. */
+async function setup() {
+  const sheet = new FakeSheetsClient();
+  const owner = new Satchel(new SheetsAdapter(sheet));
+  await owner.init();
+  await owner.grant({ agent: "grok", read: ["preference", "thread"], write: ["thread", "memory"] });
+  await owner.write({ type: "preference", title: "Vegetarian" }, { agent: USER });
+  await owner.write({ type: "preference", title: "Passport number", body: "X123", sensitivity: "private" }, { agent: USER });
+  const trip = await owner.write(
+    { type: "thread", title: "Japan trip", decided: ["Apr 3 to 12", "Max $250/night"], open: ["Hotel A or B"], next: "Compare the two hotels" },
+    { agent: USER },
+  );
+  if (trip.status !== "written") throw new Error("setup failed");
+
+  let opened = 0;
+  const deps: HandlerDeps = {
+    key,
+    openStorage: async (target) => {
+      if (target.kind !== "google-sheets" || target.spreadsheetId !== "sheet-1") throw new Error("wrong storage");
+      opened++;
+      return { adapter: new SheetsAdapter(sheet) };
+    },
+  };
+  const credential = (agent: string) =>
+    sealCredential(
+      { v: 1, agent, storage: { kind: "google-sheets", spreadsheetId: "sheet-1", refreshToken: "rt" }, iat: "2026-12-03T00:00:00Z" },
+      key,
+    );
+  const connect = async (agent: string, viaUrl = false) => {
+    const cred = credential(agent);
+    const url = viaUrl ? `https://satchel.test/api/mcp/${cred}` : "https://satchel.test/api/mcp";
+    const transport = new StreamableHTTPClientTransport(new URL(url), {
+      fetch: (input, init) => handleMcpRequest(new Request(input, init), deps),
+      requestInit: viaUrl ? {} : { headers: { Authorization: `Bearer ${cred}` } },
+    });
+    const client = new Client({ name: "test-agent", version: "1.0.0" });
+    await client.connect(transport);
+    return client;
+  };
+  const text = (res: unknown) => ((res as { content: { text: string }[] }).content[0].text);
+  return { owner, trip: trip.record as ThreadRecord, connect, text, opened: () => opened };
+}
+
+describe("MCP server", () => {
+  it("lists the four tools", async () => {
+    const { connect } = await setup();
+    const client = await connect("grok");
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name).sort()).toEqual(["satchel_get", "satchel_handoff", "satchel_list", "satchel_write"]);
+  });
+
+  it("hands off the active thread and never leaks private records", async () => {
+    const { connect, text } = await setup();
+    const client = await connect("grok");
+    const handoff = text(await client.callTool({ name: "satchel_handoff", arguments: {} }));
+    expect(handoff).toContain("Continuing: Japan trip");
+    expect(handoff).toContain("- Max $250/night");
+    expect(handoff).toContain("Next step: Compare the two hotels");
+    expect(handoff).toContain("- Vegetarian");
+    expect(handoff).not.toContain("Passport");
+    const listed = JSON.parse(text(await client.callTool({ name: "satchel_list", arguments: {} })));
+    expect(listed.map((r: { title: string }) => r.title).sort()).toEqual(["Japan trip", "Vegetarian"]);
+  });
+
+  it("writes back with version checks, attributed to the agent", async () => {
+    const { connect, text, owner, trip } = await setup();
+    const client = await connect("grok");
+    const ok = JSON.parse(text(await client.callTool({
+      name: "satchel_write",
+      arguments: { id: trip.id, type: "thread", decided: [...trip.decided, "Hotel A"], open: [], next: "Book Hotel A", ifVersion: 1 },
+    })));
+    expect(ok.status).toBe("written");
+    expect(ok.record.source.agent).toBe("grok");
+    expect((await owner.get(USER, trip.id) as ThreadRecord | null)?.next).toBe("Book Hotel A");
+
+    const stale = JSON.parse(text(await client.callTool({
+      name: "satchel_write",
+      arguments: { id: trip.id, type: "thread", next: "Something else", ifVersion: 1 },
+    })));
+    expect(stale.status).toBe("conflict");
+    expect(await owner.conflicts()).toHaveLength(1);
+  });
+
+  it("refuses writes outside the agent's grant and unconfirmed confirmations", async () => {
+    const { connect } = await setup();
+    const client = await connect("grok");
+    const denied = await client.callTool({ name: "satchel_write", arguments: { type: "preference", title: "Likes jazz" } });
+    expect(denied.isError).toBe(true);
+    const unconfirmed = await client.callTool({ name: "satchel_write", arguments: { type: "thread", title: "Flight", status: "confirmed" } });
+    expect(unconfirmed.isError).toBe(true);
+  });
+
+  it("gives an ungranted agent nothing", async () => {
+    const { connect, text } = await setup();
+    const client = await connect("stranger");
+    expect(JSON.parse(text(await client.callTool({ name: "satchel_list", arguments: {} })))).toEqual([]);
+  });
+
+  it("accepts the credential in the URL for clients that only take a URL", async () => {
+    const { connect, text } = await setup();
+    const client = await connect("grok", true);
+    expect(text(await client.callTool({ name: "satchel_handoff", arguments: {} }))).toContain("Japan trip");
+  });
+
+  it("rejects missing, forged and tampered credentials", async () => {
+    const { opened } = await setup();
+    const deps: HandlerDeps = { key, openStorage: async () => { throw new Error("must not open storage"); } };
+    const post = (headers: Record<string, string>) =>
+      handleMcpRequest(new Request("https://satchel.test/api/mcp", { method: "POST", headers: { "content-type": "application/json", ...headers }, body: "{}" }), deps);
+    expect((await post({})).status).toBe(401);
+    const otherKey = sealCredential({ v: 1, agent: "grok", storage: { kind: "postgres", url: "x" }, iat: "" }, randomBytes(32));
+    expect((await post({ authorization: `Bearer ${otherKey}` })).status).toBe(401);
+    const good = sealCredential({ v: 1, agent: "grok", storage: { kind: "postgres", url: "x" }, iat: "" }, key);
+    const tampered = good.slice(0, -2) + (good.endsWith("A") ? "BB" : "AA");
+    expect((await post({ authorization: `Bearer ${tampered}` })).status).toBe(401);
+    expect(opened()).toBe(0);
+  });
+
+  it("seals credentials so the storage token can't be read without the key", () => {
+    const cred = { v: 1 as const, agent: "muse", storage: { kind: "postgres" as const, url: "postgres://secret" }, iat: "2026-12-03" };
+    const sealed = sealCredential(cred, key);
+    expect(sealed).not.toContain("secret");
+    expect(openCredential(sealed, key)).toEqual(cred);
+  });
+});
+
+describe("handoff text", () => {
+  it("flags stale observed prices", () => {
+    const text = handoffText(
+      [{ id: "1", type: "preference", title: "Hotel A price", body: "$240/night", version: 1, status: "suggested", sensitivity: "normal", source: { agent: "grok" }, observedAt: "2026-11-01T00:00:00Z", createdAt: "", updatedAt: "" }],
+      { now: new Date("2026-12-03T00:00:00Z") },
+    );
+    expect(text).toContain("$240/night (as of 2026-11-01, may be stale)");
+  });
+});

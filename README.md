@@ -2,8 +2,6 @@
 
 Satchel keeps one body of context (preferences, memories and active threads) in sync across your always-on agents, such as Grok, Grok Bot, Muse and Dots. The context lives in storage **you** own. Satchel never stores it.
 
-Design spec: [Context Sync: portable context format spec](https://claude.ai/artifact/CNTECvBNqxEZTmRqjgViUi)
-
 ## What's here (step 2: storage)
 
 | Path | What it is |
@@ -62,3 +60,17 @@ Implement `StorageAdapter` and run the conformance suite against it:
 import { conformance } from "./test/conformance.js";
 conformance("my-store", async () => new MyStoreAdapter(/* a fresh, empty store */));
 ```
+
+## MCP server (step 3)
+
+Agents that support remote MCP (Grok, Grok Bot, Muse) connect to one stateless serverless function, `api/mcp.ts`. It keeps nothing between requests:
+
+1. The agent sends its Satchel credential (`Authorization: Bearer sat1_…`, or as the last URL segment for clients that only take a URL).
+2. The function decrypts it with `SATCHEL_SECRET` (AES-256-GCM). Inside are the agent's name and the user's own storage location and token.
+3. It connects to the user's Sheet or Postgres, applies the user's grants, answers, and disconnects.
+
+Tools: `satchel_handoff` (decided, still open, next step, plus preferences), `satchel_list`, `satchel_get`, `satchel_write`. Agents can't delete, can't read private records, and can't confirm anything without the user's word or evidence.
+
+Deploy on Vercel with three environment variables: `SATCHEL_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (see `.env.example`). Never commit real values: this repository is public, and CI runs a secret scan.
+
+For development, mint a credential with `npx tsx scripts/mint.ts <agent> postgres <url>`. The setup app will do this for users.
