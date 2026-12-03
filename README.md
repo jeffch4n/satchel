@@ -74,3 +74,7 @@ Tools: `satchel_handoff` (decided, still open, next step, plus preferences), `sa
 Deploy on Vercel with three environment variables: `SATCHEL_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (see `.env.example`). Never commit real values: this repository is public, and CI runs a secret scan.
 
 To run the demo end to end, follow [docs/SETUP.md](docs/SETUP.md). The setup app will replace these steps for users.
+
+## Next: shared spaces
+
+[docs/SHARED-SPACES.md](docs/SHARED-SPACES.md) proposes how two people's agents (for example, a couple's Muses) share context through a shared Satchel while each keeps a private one.
