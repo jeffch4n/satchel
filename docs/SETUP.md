@@ -8,7 +8,7 @@ Nothing you create here goes in the repository. Secrets live only in Vercel's en
 
 1. In [Vercel](https://vercel.com/new), import the `satchel` repository. Leave the framework as **Other**; `vercel.json` already sets the build.
 2. Under **Environment Variables**, add:
-   - `SATCHEL_SECRET`: 32 random bytes, base64. Make one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. If it ever leaks, replace it: every connector stops working and you sign in again.
+   - `SATCHEL_SECRET` (mark it **Sensitive**): a random passphrase of at least 32 characters, for example one your password manager generates, or 32 bytes in base64. If it ever leaks, replace it: every connector stops working and you sign in again.
    - `SATCHEL_URL`: the deployment's production URL, for example `https://satchel-abc.vercel.app`.
 3. Deploy.
 
