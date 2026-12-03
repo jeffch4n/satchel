@@ -1,0 +1,64 @@
+# Satchel
+
+Satchel keeps one body of context (preferences, memories and active threads) in sync across your always-on agents, such as Grok, Grok Bot, Muse and Dots. The context lives in storage **you** own. Satchel never stores it.
+
+Design spec: [Context Sync: portable context format spec](https://claude.ai/artifact/CNTECvBNqxEZTmRqjgViUi)
+
+## What's here (step 2: storage)
+
+| Path | What it is |
+| --- | --- |
+| `src/core/types.ts` | Record types: `preference`, `memory`, `thread` (Decided / Still open / Next step) |
+| `src/core/adapter.ts` | `StorageAdapter`, the contract every backend implements |
+| `src/core/satchel.ts` | `Satchel`: merge rules, status rules, per-agent grants, privacy, conflicts |
+| `src/core/files.ts` | The portable file export (Markdown + front matter, JSONL log) and `migrate()` |
+| `src/adapters/sheets.ts` | Google Sheets backend for beginners: one spreadsheet, a tab per record type |
+| `src/adapters/postgres.ts` | Postgres backend for advanced users (works with Supabase and Neon) |
+| `src/adapters/memory.ts` | In-memory reference adapter |
+| `test/conformance.ts` | The suite any adapter must pass, including your own |
+
+## Rules Satchel enforces
+
+- **Writers send the version they read.** A stale write is not applied. Both versions are kept, and `conflicts()` lists them for the user.
+- **Retries are safe.** The same idempotency key is never applied twice.
+- **Leaving a field out never erases it.** Deleting is a separate, explicit call.
+- **Only a user statement or evidence can confirm.** Setting `status: "confirmed"` needs `confirmedBy`.
+- **Agents see only what they're granted, and never `private` records.**
+- **Everything is logged**, with the agent that wrote it, so any change can be reviewed or undone.
+
+## Usage
+
+```ts
+import { Satchel, SheetsAdapter, GoogleSheetsClient, PostgresAdapter, migrate, USER } from "satchel";
+
+// Beginner: a Google Sheet in their own Drive (OAuth scope: drive.file)
+const spreadsheetId = await GoogleSheetsClient.create(auth);
+const satchel = new Satchel(new SheetsAdapter(new GoogleSheetsClient(auth, spreadsheetId)));
+await satchel.init();
+await satchel.grant({ agent: "grok", read: ["preference", "thread"], write: ["thread"] });
+
+await satchel.write(
+  { type: "thread", title: "Japan trip", decided: ["Apr 3 to 12", "Max $250/night"], open: ["Hotel A or B"], next: "Compare the two hotels" },
+  { agent: USER },
+);
+
+// Later, move to Postgres with nothing lost
+await migrate(satchel.storage, new PostgresAdapter({ connection: process.env.DATABASE_URL! }));
+```
+
+## Develop
+
+```sh
+npm install
+npm run typecheck
+DATABASE_URL=postgres://postgres:postgres@localhost/satchel_test npm test   # Postgres tests skip without it
+```
+
+## Writing your own adapter
+
+Implement `StorageAdapter` and run the conformance suite against it:
+
+```ts
+import { conformance } from "./test/conformance.js";
+conformance("my-store", async () => new MyStoreAdapter(/* a fresh, empty store */));
+```
