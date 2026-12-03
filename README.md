@@ -73,4 +73,4 @@ Tools: `satchel_handoff` (decided, still open, next step, plus preferences), `sa
 
 Deploy on Vercel with three environment variables: `SATCHEL_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (see `.env.example`). Never commit real values: this repository is public, and CI runs a secret scan.
 
-For development, mint a credential with `npx tsx scripts/mint.ts <agent> postgres <url>`. The setup app will do this for users.
+To run the demo end to end, follow [docs/SETUP.md](docs/SETUP.md). The setup app will replace these steps for users.
