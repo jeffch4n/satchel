@@ -1,6 +1,7 @@
 import { ALL_AGENTS, Satchel, ValidationError, AccessDeniedError } from "../core/satchel.js";
 import type { MessageRecord } from "../core/types.js";
-import { credentialFrom, type HandlerDeps } from "../server/handler.js";
+import { busy, credentialFrom, type HandlerDeps } from "../server/handler.js";
+import { StorageBusyError } from "../adapters/sheets.js";
 import { credentialProblem, InvalidCredentialError, openCredential } from "../server/credentials.js";
 import {
   contextOf,
@@ -138,6 +139,7 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
     const result = await run(op, obj(body.params) ?? {}, { satchel, agent: cred.agent, v, wake });
     return rpc(id, { result }, v);
   } catch (err) {
+    if (err instanceof StorageBusyError) return busy(err);
     if (err instanceof RpcError) return rpc(id, { error: { code: err.code, message: err.message } }, v);
     if (err instanceof ValidationError) return rpc(id, { error: { code: E.invalidParams, message: err.message } }, v);
     if (err instanceof AccessDeniedError) return rpc(id, { error: { code: E.invalidParams, message: err.message } }, v);
@@ -264,8 +266,8 @@ async function send(p: Params, ctx: Ctx): Promise<unknown> {
 /** A task is a message the caller sent or received, plus the replies to it. */
 async function findTask(ctx: Ctx, id: string | undefined): Promise<{ m: MessageRecord; replies: MessageRecord[] }> {
   if (!id) throw new RpcError(E.invalidParams, "id is required");
-  const m = await ctx.satchel.get(ctx.agent, id).catch(() => null);
-  if (m?.type !== "message") throw new RpcError(E.taskNotFound, "Task not found");
+  const m = await ctx.satchel.findMessage(ctx.agent, id).catch(() => null);
+  if (!m) throw new RpcError(E.taskNotFound, "Task not found");
   const all = (await ctx.satchel.list(ctx.agent, "message")) as MessageRecord[];
   return { m, replies: all.filter((r) => r.replyTo === m.id) };
 }

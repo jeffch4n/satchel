@@ -160,6 +160,37 @@ export function conformance(name: string, make: () => Promise<StorageAdapter>): 
       expect(await moved.inbox("dots")).toEqual([]);
     });
 
+    it("deletes a message once everyone it was for has read it, and only messages", async () => {
+      const s = await fresh();
+      for (const agent of ["muse", "dots", "grok"]) {
+        await s.grant({ agent, read: ["preference", "message"], write: ["preference", "message"] });
+      }
+      const pref = await s.write({ type: "preference", title: "Aisle seat" }, { agent: "muse" });
+      const all = await s.sendMessage({ to: "*", body: "Trip moved" }, { agent: "muse" });
+      const toUser = await s.sendMessage({ to: "user", body: "Your hotel is booked" }, { agent: "dots" });
+
+      // A broadcast stays until every other agent has read it.
+      await s.markRead("dots", [all.record.id]);
+      expect(await s.get(USER, all.record.id)).not.toBeNull();
+      await s.markRead("muse", [all.record.id]); // the sender reading doesn't count
+      await s.markRead("grok", [all.record.id]);
+      expect(await s.get(USER, all.record.id)).toBeNull();
+
+      await s.markRead(USER, [toUser.record.id]);
+      expect(await s.get(USER, toUser.record.id)).toBeNull();
+      expect(await s.list(USER, "message")).toEqual([]);
+      // Nothing else is ever deleted.
+      expect((await s.list(USER)).map((r) => r.id)).toEqual([pref.status === "written" ? pref.record.id : ""]);
+
+      // The sweep clears read messages left from before, a few at a time.
+      const left = await s.sendMessage({ to: "dots", body: "Old" }, { agent: "muse" });
+      if (left.status !== "written") throw new Error("not written");
+      const read = { ...left.record, readBy: ["dots"], version: 2 };
+      await s.storage.put(read, 1, { at: read.updatedAt, action: "update", recordId: read.id, recordType: "message", agent: "dots", version: 2, idempotencyKey: "old-read", record: read });
+      expect(await s.sweepExpiredMessages()).toBe(1);
+      expect(await s.get(USER, left.record.id)).toBeNull();
+    });
+
     it("delivers messages to the addressed agent, with read state per agent and expiry", async () => {
       let now = "2026-12-05T00:00:00.000Z";
       const s = new Satchel(await make(), () => now);
@@ -197,10 +228,13 @@ export function conformance(name: string, make: () => Promise<StorageAdapter>): 
       await s.markRead("dots", [note.record.id]);
       await s.markRead("dots", [note.record.id]); // idempotent
       expect((await s.inbox("dots")).map((m) => m.id)).toEqual([all.record.id]);
-      expect((await s.inbox("dots", { includeRead: true })).map((m) => m.id)).toEqual([note.record.id, all.record.id]);
-      expect(((await s.get(USER, note.record.id)) as MessageRecord).readBy).toEqual(["dots"]);
+      // Its only recipient read it, so it is deleted; the log keeps the last copy.
+      expect(await s.get(USER, note.record.id)).toBeNull();
+      expect((await s.findMessage("dots", note.record.id))?.readBy).toEqual(["dots"]);
+      expect(await s.findMessage("grok", note.record.id)).toBeNull();
+      expect((await s.history(note.record.id)).map((e) => e.action)).toEqual(["create", "delete"]);
 
-      // A reply goes back to the sender by default.
+      // A reply goes back to the sender by default, even after the original was deleted.
       const reply = await s.sendMessage({ replyTo: note.record.id, body: "Booked, confirmation 123" }, { agent: "dots" });
       expect(reply.record).toMatchObject({ to: "muse", replyTo: note.record.id });
 

@@ -119,7 +119,7 @@
       <li>Messages are stored in your own storage (a <em>Messages</em> tab in your sheet), not on a relay.</li>
       <li>The recipient sees new messages at the top of its next <code>satchel_handoff</code>, or with <code>satchel_inbox</code>, and calls <code>satchel_mark_read</code> once it has told you.</li>
       <li>Send to one agent by name, to <code>"*"</code> for every agent, or to <code>"user"</code> for you.</li>
-      <li>Read state is tracked per agent, and messages expire after 30 days by default.</li>
+      <li>Read state is tracked per agent. Once everyone a message was for has read it, Satchel deletes it from your storage, so your sheet stays small (the change log keeps a copy, so replies still work). In a shared space, a person counts as having read it once any of their assistants has. Unread messages expire after 30 days by default.</li>
       <li>Agents are told to only pass on what you agreed to share.</li>
     </ul>
     <p>Messages reach the recipient in this order: a <a href="#a2a">wake-up</a> if it registered one, otherwise its next scheduled check, otherwise the sending agent asks you to mention it. The result of every send says which applies.</p>

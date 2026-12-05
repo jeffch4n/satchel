@@ -34,7 +34,11 @@ const SESSION_TTL_S = 60 * 60;
 /** Pre-ticked in the picker. */
 const SUGGESTED_AGENTS = ["muse", "dots"];
 const MAX_AGENTS = 10;
-const DEFAULT_GRANT = { read: ["preference", "memory", "thread", "message"], write: ["memory", "thread", "message"] } as const;
+/**
+ * What a connected assistant may do. Preferences an agent writes start as
+ * "suggested", and only the user (or evidence) can confirm them.
+ */
+const DEFAULT_GRANT = { read: ["preference", "memory", "thread", "message"], write: ["preference", "memory", "thread", "message"] } as const;
 
 /** What the flows need from one signed-in Google account. Faked in tests. */
 export interface GoogleSession {
@@ -348,9 +352,20 @@ async function setUpPrivate(google: GoogleSession, agents: string[]): Promise<{ 
   const spreadsheetId = existing ?? (await google.createSheet("Satchel", "private"));
   const satchel = new Satchel(google.openSheet(spreadsheetId));
   await satchel.init();
-  const granted = new Set((await satchel.storage.getManifest())?.grants.map((g) => g.agent) ?? []);
+  // Connecting an agent again tops its grant up to the defaults, keeping anything extra it had and its key.
+  const grants = (await satchel.storage.getManifest())?.grants ?? [];
   for (const agent of agents) {
-    if (!granted.has(agent)) await satchel.grant(newGrant(agent));
+    const prev = grants.find((g) => g.agent === agent);
+    if (!prev) {
+      await satchel.grant(newGrant(agent));
+      continue;
+    }
+    const union = (a: readonly string[], b: readonly string[]) => [...new Set([...b, ...a])];
+    await satchel.grant({
+      ...prev,
+      read: union(DEFAULT_GRANT.read, prev.read) as AgentGrant["read"],
+      write: union(DEFAULT_GRANT.write, prev.write) as AgentGrant["write"],
+    });
   }
   if (!existing) {
     await satchel.write(

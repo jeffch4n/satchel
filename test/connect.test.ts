@@ -143,7 +143,7 @@ describe("browser sign-in", () => {
     expect(google.sheets.size).toBe(1);
     expect(page).not.toContain("You're set up");
     const grants = (await satchel.storage.getManifest())!.grants;
-    expect(grants.map((g) => g.agent)).toEqual(["grok", "muse", "dots"]);
+    expect(grants.map((g) => g.agent).sort()).toEqual(["dots", "grok", "muse"]);
     expect(grants.find((g) => g.agent === "muse")!.tokenId).toBe(before);
     expect(await satchel.list(USER)).toHaveLength(1);
   });
@@ -190,6 +190,21 @@ describe("browser sign-in", () => {
     const { session } = await connect(d, "?agents=muse");
     const out = await act(d, session, { action: "signout" });
     expect(out.headers.get("set-cookie")).toContain("Max-Age=0");
+  });
+
+  it("tops up an older grant when the agent connects again, and lets it suggest preferences", async () => {
+    const { d, sheet } = deps();
+    const first = await start(d, "?agents=muse");
+    await handleConnect(new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(first.state)}`, { headers: { cookie: first.cookie } }), d);
+    const satchel = new Satchel(new SheetsAdapter(sheet()!));
+    await satchel.grant({ agent: "muse", read: ["memory"], write: ["memory"], });
+    const again = await start(d, "?agents=muse");
+    await handleConnect(new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(again.state)}`, { headers: { cookie: again.cookie } }), d);
+    const grant = (await satchel.storage.getManifest())?.grants.find((g) => g.agent === "muse");
+    expect(grant?.write).toEqual(expect.arrayContaining(["preference", "memory", "thread", "message"]));
+    const res = await satchel.write({ type: "preference", title: "Oat milk" }, { agent: "muse" });
+    expect(res.status).toBe("written");
+    if (res.status === "written") expect(res.record.status).toBe("suggested");
   });
 
   it("rejects a callback without the matching cookie", async () => {

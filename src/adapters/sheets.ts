@@ -16,18 +16,25 @@ import {
   type Status,
 } from "../core/types.js";
 
+/** One change to a tab. Row indexes are 0-based and count data rows only (the header is row -1). */
+export type RowWrite =
+  | { kind: "append"; tab: string; rows: string[][] }
+  | { kind: "update"; tab: string; index: number; row: string[] }
+  | { kind: "delete"; tab: string; index: number };
+
 /**
- * The handful of spreadsheet operations Satchel needs. `GoogleSheetsClient`
- * implements it against the real API; tests use `FakeSheetsClient`.
- * Row indexes are 0-based and count data rows only (the header is row -1).
+ * The spreadsheet operations Satchel needs, shaped so each one is a single
+ * API request: Google counts quota per request, not per row or per tab.
+ * `GoogleSheetsClient` implements it against the real API; tests use
+ * `FakeSheetsClient`.
  */
 export interface SheetsClient {
-  tabs(): Promise<string[]>;
-  addTab(name: string, headers: string[]): Promise<void>;
-  readRows(tab: string): Promise<string[][]>;
-  appendRows(tab: string, rows: string[][]): Promise<void>;
-  updateRow(tab: string, index: number, row: string[]): Promise<void>;
-  deleteRow(tab: string, index: number): Promise<void>;
+  /** Data rows of each named tab, all in one read. A tab that doesn't exist is left out of the result. */
+  read(tabs: string[]): Promise<Map<string, string[][]>>;
+  /** Add tabs with their header rows. */
+  addTabs(tabs: { name: string; headers: string[] }[]): Promise<void>;
+  /** Apply every change in one request, all or nothing. Deletes in one tab must come highest index first. */
+  write(changes: RowWrite[]): Promise<void>;
 }
 
 /** One tab per record type, plus the manifest and the change log. */
@@ -120,10 +127,28 @@ function rowToEvent(row: string[]): LogEvent {
   return e;
 }
 
+const RECORD_TABS: string[] = RECORD_TYPES.map((t) => TABS[t]);
+const headersOf = (tab: string): string[] =>
+  HEADERS[(Object.keys(TABS) as (keyof typeof TABS)[]).find((k) => TABS[k] === tab)!];
+
+export interface SheetsAdapterOptions {
+  /**
+   * Keep what was read for the life of this adapter, and keep it up to date
+   * with this adapter's own writes. Turn on only when the adapter lives for
+   * one request, as the server does: it then reads the sheet once per
+   * request. Off, each call reads the sheet afresh (still in one request).
+   */
+  cache?: boolean;
+}
+
 /**
  * Google Sheets adapter for beginners: one spreadsheet in the user's own
  * Drive, a tab per record type, one row per record. People can read and edit
  * it by hand.
+ *
+ * Quota: Google allows about 60 reads and 60 writes a minute per user. Every
+ * call here costs at most one read (all record tabs at once, plus the log when
+ * a write needs it) and one write (the record and its log row together).
  *
  * Limitation: the Sheets API has no transactions, so the version check and
  * the write are two calls. Two agents writing the same record in the same
@@ -132,34 +157,49 @@ function rowToEvent(row: string[]): LogEvent {
  */
 export class SheetsAdapter implements StorageAdapter {
   readonly kind = "google-sheets";
+  /** Manifest and record tabs, as last read or written. */
+  private tabs?: Map<string, string[][]>;
+  private log?: string[][];
+  private loading?: Promise<void>;
 
-  constructor(private readonly client: SheetsClient) {}
+  constructor(
+    private readonly client: SheetsClient,
+    private readonly opts: SheetsAdapterOptions = {},
+  ) {}
 
   async init(): Promise<void> {
-    const existing = new Set(await this.client.tabs());
-    for (const key of Object.keys(TABS) as (keyof typeof TABS)[]) {
-      if (!existing.has(TABS[key])) await this.client.addTab(TABS[key], HEADERS[key]);
-    }
+    this.begin();
+    const all = Object.values(TABS) as string[];
+    const found = await this.client.read(all);
+    const missing = all.filter((t) => !found.has(t));
+    if (missing.length) await this.client.addTabs(missing.map((name) => ({ name, headers: headersOf(name) })));
+    for (const t of missing) found.set(t, []);
+    this.log = found.get(TABS.log)!;
+    found.delete(TABS.log);
+    this.tabs = found;
   }
 
   async getManifest(): Promise<Manifest | null> {
-    const row = (await this.client.readRows(TABS.manifest)).find((r) => r[0] === "manifest");
+    this.begin();
+    const row = (await this.records()).get(TABS.manifest)!.find((r) => r[0] === "manifest");
     return row ? JSON.parse(row[1]) : null;
   }
 
   async setManifest(manifest: Manifest): Promise<void> {
-    const rows = await this.client.readRows(TABS.manifest);
+    this.begin();
+    const rows = (await this.records()).get(TABS.manifest)!;
     const index = rows.findIndex((r) => r[0] === "manifest");
     const row = ["manifest", JSON.stringify(manifest)];
-    if (index < 0) await this.client.appendRows(TABS.manifest, [row]);
-    else await this.client.updateRow(TABS.manifest, index, row);
+    await this.commit([index < 0 ? { kind: "append", tab: TABS.manifest, rows: [row] } : { kind: "update", tab: TABS.manifest, index, row }]);
   }
 
   async list(type?: RecordType): Promise<ContextRecord[]> {
+    this.begin();
+    const tabs = await this.records();
     const types: readonly RecordType[] = type ? [type] : RECORD_TYPES;
     const out: ContextRecord[] = [];
     for (const t of types) {
-      for (const row of await this.rows(t)) {
+      for (const row of tabs.get(TABS[t])!) {
         if (row[0]) out.push(rowToRecord(t, row));
       }
     }
@@ -167,12 +207,15 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async get(id: string): Promise<ContextRecord | null> {
+    this.begin();
     return (await this.find(id))?.record ?? null;
   }
 
   async put(record: ContextRecord, ifVersion: number, event: LogEvent): Promise<PutResult> {
-    if (await this.seen(event.idempotencyKey)) {
-      return { record: (await this.get(record.id)) ?? record, replayed: true };
+    this.begin();
+    await this.load(true, true);
+    if (this.seen(event.idempotencyKey)) {
+      return { record: (await this.find(record.id))?.record ?? record, replayed: true };
     }
     const found = await this.find(record.id);
     if ((found?.record.version ?? 0) !== ifVersion) {
@@ -181,81 +224,219 @@ export class SheetsAdapter implements StorageAdapter {
     if (found && found.record.type !== record.type) {
       throw new VersionConflictError(record.id, ifVersion, found.record);
     }
-    if (found) await this.client.updateRow(TABS[record.type], found.index, recordToRow(record));
-    else await this.client.appendRows(TABS[record.type], [recordToRow(record)]);
-    await this.client.appendRows(TABS.log, [eventToRow(event)]);
+    const tab = TABS[record.type];
+    const row = recordToRow(record);
+    await this.commit([
+      found ? { kind: "update", tab, index: found.index, row } : { kind: "append", tab, rows: [row] },
+      { kind: "append", tab: TABS.log, rows: [eventToRow(event)] },
+    ]);
     return { record, replayed: false };
   }
 
   async remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {
-    if (await this.seen(event.idempotencyKey)) return { replayed: true };
+    this.begin();
+    await this.load(true, true);
+    if (this.seen(event.idempotencyKey)) return { replayed: true };
     const found = await this.find(id);
     if (!found || found.record.version !== ifVersion) {
       throw new VersionConflictError(id, ifVersion, found?.record ?? null);
     }
-    await this.client.deleteRow(TABS[found.record.type], found.index);
-    await this.client.appendRows(TABS.log, [eventToRow(event)]);
+    await this.commit([
+      { kind: "delete", tab: TABS[found.record.type], index: found.index },
+      { kind: "append", tab: TABS.log, rows: [eventToRow(event)] },
+    ]);
     return { replayed: false };
   }
 
   async appendLog(event: LogEvent): Promise<void> {
-    if (!(await this.seen(event.idempotencyKey))) {
-      await this.client.appendRows(TABS.log, [eventToRow(event)]);
+    this.begin();
+    await this.load(false, true);
+    if (!this.seen(event.idempotencyKey)) {
+      await this.commit([{ kind: "append", tab: TABS.log, rows: [eventToRow(event)] }]);
     }
   }
 
   async readLog(): Promise<LogEvent[]> {
-    return (await this.client.readRows(TABS.log)).filter((r) => r[0]).map(rowToEvent);
+    this.begin();
+    await this.load(false, true);
+    return this.log!.filter((r) => r[0]).map(rowToEvent);
   }
 
   async importAll(records: ContextRecord[], log: LogEvent[]): Promise<void> {
+    this.begin();
+    await this.load(true, true);
     if ((await this.list()).length > 0) throw new StoreNotEmptyError(this.kind);
+    const changes: RowWrite[] = [];
     for (const t of RECORD_TYPES) {
       const rows = records.filter((r) => r.type === t).map(recordToRow);
-      if (rows.length) await this.client.appendRows(TABS[t], rows);
+      if (rows.length) changes.push({ kind: "append", tab: TABS[t], rows });
     }
-    if (log.length) await this.client.appendRows(TABS.log, log.map(eventToRow));
+    if (log.length) changes.push({ kind: "append", tab: TABS.log, rows: log.map(eventToRow) });
+    if (changes.length) await this.commit(changes);
+  }
+
+  /** Without the request cache, every call starts from a fresh read. */
+  private begin(): void {
+    if (!this.opts.cache) {
+      this.tabs = undefined;
+      this.log = undefined;
+    }
+  }
+
+  private async records(): Promise<Map<string, string[][]>> {
+    await this.load(true, false);
+    return this.tabs!;
+  }
+
+  /**
+   * Read what's not loaded yet, in one request: the manifest and record tabs,
+   * and the log when asked. A sheet made before a record type existed (such
+   * as Messages) gets the tab added the first time it is read, so older
+   * Satchels keep working without a manual upgrade.
+   */
+  private async load(records: boolean, log: boolean): Promise<void> {
+    // Tools look things up in parallel; let them share one read.
+    while (this.loading) await this.loading;
+    const done = this.read(records, log);
+    this.loading = done.finally(() => (this.loading = undefined));
+    await this.loading;
+  }
+
+  private async read(records: boolean, log: boolean): Promise<void> {
+    const wanted = [
+      ...(records && !this.tabs ? [TABS.manifest, ...RECORD_TABS] : []),
+      ...(log && !this.log ? [TABS.log] : []),
+    ];
+    if (!wanted.length) return;
+    const found = await this.client.read(wanted);
+    const missing = wanted.filter((t) => !found.has(t));
+    // Only upgrade a sheet that is already a Satchel (it has a Manifest tab).
+    const isSatchel = found.has(TABS.manifest) || (!wanted.includes(TABS.manifest) && !!this.tabs);
+    if (missing.length && isSatchel && missing.some((t) => t !== TABS.manifest)) {
+      const add = missing.filter((t) => t !== TABS.manifest);
+      await this.client.addTabs(add.map((name) => ({ name, headers: headersOf(name) })));
+    }
+    for (const t of missing) found.set(t, []);
+    if (wanted.includes(TABS.log)) this.log = found.get(TABS.log)!;
+    found.delete(TABS.log);
+    if (wanted.includes(TABS.manifest)) this.tabs = found;
+  }
+
+  /** Write, then mirror the change into what this adapter has loaded. */
+  private async commit(changes: RowWrite[]): Promise<void> {
+    try {
+      await this.client.write(changes);
+    } catch (err) {
+      this.tabs = undefined;
+      this.log = undefined;
+      throw err;
+    }
+    for (const c of changes) {
+      const rows = c.tab === TABS.log ? this.log : this.tabs?.get(c.tab);
+      if (!rows) continue;
+      if (c.kind === "append") rows.push(...c.rows.map((r) => [...r]));
+      else if (c.kind === "update") rows[c.index] = [...c.row];
+      else rows.splice(c.index, 1);
+    }
   }
 
   private async find(id: string): Promise<{ record: ContextRecord; index: number } | null> {
+    const tabs = await this.records();
     for (const t of RECORD_TYPES) {
-      const rows = await this.rows(t);
+      const rows = tabs.get(TABS[t])!;
       const index = rows.findIndex((r) => r[0] === id);
       if (index >= 0) return { record: rowToRecord(t, rows[index]), index };
     }
     return null;
   }
 
-  /**
-   * Rows of a record tab. A sheet made before a record type existed (such as
-   * Messages) gets the tab added the first time it is needed, so older
-   * Satchels keep working without a manual upgrade.
-   */
-  private async rows(type: RecordType): Promise<string[][]> {
-    try {
-      return await this.client.readRows(TABS[type]);
-    } catch (err) {
-      if ((await this.client.tabs()).includes(TABS[type])) throw err;
-      await this.client.addTab(TABS[type], HEADERS[type]);
-      return [];
-    }
-  }
-
-  private async seen(key: string): Promise<boolean> {
-    return (await this.client.readRows(TABS.log)).some((r) => r[6] === key);
+  private seen(key: string): boolean {
+    return this.log!.some((r) => r[6] === key);
   }
 }
+
+/** Raised when Google keeps refusing for quota after a few retries. */
+export class StorageBusyError extends Error {
+  constructor(readonly retryAfterSeconds: number, cause?: unknown) {
+    super(
+      "Google Sheets is rate limiting this Satchel right now (too many requests a minute). " +
+        `Try again in about ${retryAfterSeconds} seconds.`,
+    );
+    this.name = "StorageBusyError";
+    if (cause) Object.assign(this, { cause });
+  }
+}
+
+const statusOf = (err: unknown): number | undefined => {
+  const e = err as { status?: unknown; code?: unknown; response?: { status?: unknown } };
+  for (const v of [e?.response?.status, e?.status, e?.code]) {
+    const n = Number(v);
+    if (Number.isInteger(n) && n >= 100 && n < 600) return n;
+  }
+  return undefined;
+};
+
+export interface RetryOptions {
+  /** Retries after the first try. */
+  retries?: number;
+  /** First wait in ms; doubles each time, plus jitter. */
+  baseMs?: number;
+  /** Also retry 5xx errors. Only safe for reads: a write may have landed. */
+  retryServerErrors?: boolean;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Run a Google API call, retrying 429 (and, for reads, 5xx) with exponential
+ * backoff and jitter. The waits stay short (under about 8 seconds in all) so a
+ * serverless request finishes; if Google still refuses, StorageBusyError.
+ */
+export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions = {}): Promise<T> {
+  const retries = opts.retries ?? 3;
+  const base = opts.baseMs ?? 1000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const status = statusOf(err);
+      const retryable = status === 429 || (opts.retryServerErrors && status !== undefined && status >= 500);
+      if (!retryable) throw err;
+      if (attempt >= retries) throw status === 429 ? new StorageBusyError(60, err) : err;
+      await sleep(base * 2 ** attempt + Math.floor(Math.random() * base));
+    }
+  }
+}
+
+type Cell = sheets_v4.Schema$CellData;
+const cellText = (c: Cell | undefined): string => {
+  const v = c?.effectiveValue;
+  if (!v) return "";
+  if (v.stringValue !== undefined && v.stringValue !== null) return v.stringValue;
+  if (v.numberValue !== undefined && v.numberValue !== null) return String(v.numberValue);
+  if (v.boolValue !== undefined && v.boolValue !== null) return String(v.boolValue);
+  return "";
+};
+const toCells = (row: string[]): sheets_v4.Schema$RowData => ({
+  values: row.map((v) => ({ userEnteredValue: { stringValue: v } })),
+});
 
 /**
  * SheetsClient over the real Google Sheets API. `auth` is any googleapis auth
  * client (OAuth2 for a signed-in user). Request only the `drive.file` scope:
  * the app then sees the one spreadsheet it created and nothing else in Drive.
+ *
+ * Every method is one API request (two for addTabs), retried on 429.
  */
 export class GoogleSheetsClient implements SheetsClient {
   private readonly api: sheets_v4.Sheets;
   private sheetIds = new Map<string, number>();
 
-  constructor(auth: sheets_v4.Options["auth"], private readonly spreadsheetId: string) {
+  constructor(
+    auth: sheets_v4.Options["auth"],
+    private readonly spreadsheetId: string,
+    private readonly retry: RetryOptions = {},
+  ) {
     this.api = googleSheets({ version: "v4", auth });
   }
 
@@ -263,109 +444,164 @@ export class GoogleSheetsClient implements SheetsClient {
   static async create(auth: sheets_v4.Options["auth"], title = "Satchel"): Promise<string> {
     const api = googleSheets({ version: "v4", auth });
     const keys = Object.keys(TABS) as (keyof typeof TABS)[];
-    const res = await api.spreadsheets.create({
-      requestBody: {
-        properties: { title },
-        sheets: keys.map((k) => ({
-          properties: { title: TABS[k], gridProperties: { frozenRowCount: 1 } },
-          data: [{ rowData: [{ values: HEADERS[k].map((h) => ({ userEnteredValue: { stringValue: h } })) }] }],
-        })),
-      },
-    });
+    const res = await withRetry(() =>
+      api.spreadsheets.create({
+        requestBody: {
+          properties: { title },
+          sheets: keys.map((k) => ({
+            properties: { title: TABS[k], gridProperties: { frozenRowCount: 1 } },
+            data: [{ rowData: [{ values: HEADERS[k].map((h) => ({ userEnteredValue: { stringValue: h } })) }] }],
+          })),
+        },
+      }),
+    );
     return res.data.spreadsheetId!;
   }
 
-  async tabs(): Promise<string[]> {
-    const res = await this.api.spreadsheets.get({ spreadsheetId: this.spreadsheetId, fields: "sheets.properties" });
+  /**
+   * One spreadsheets.get with a range per tab returns the rows and the tab
+   * ids together. If a tab is missing, Google refuses the whole request, so
+   * look up which tabs exist and ask again for just those.
+   */
+  async read(tabs: string[]): Promise<Map<string, string[][]>> {
+    try {
+      return await this.readExisting(tabs);
+    } catch (err) {
+      if (statusOf(err) !== 400) throw err;
+      const existing = await this.titles();
+      const present = tabs.filter((t) => existing.has(t));
+      return present.length ? this.readExisting(present) : new Map();
+    }
+  }
+
+  private async readExisting(tabs: string[]): Promise<Map<string, string[][]>> {
+    const res = await withRetry(
+      () =>
+        this.api.spreadsheets.get({
+          spreadsheetId: this.spreadsheetId,
+          ranges: tabs.map((t) => `'${t}'!A2:Z`),
+          includeGridData: true,
+          fields: "sheets(properties(sheetId,title),data(rowData(values(effectiveValue))))",
+        }),
+      { retryServerErrors: true, ...this.retry },
+    );
+    const out = new Map<string, string[][]>();
+    for (const s of res.data.sheets ?? []) {
+      const title = s.properties!.title!;
+      this.sheetIds.set(title, s.properties!.sheetId!);
+      const rows = (s.data?.[0]?.rowData ?? []).map((r) => (r.values ?? []).map(cellText));
+      // Google omits trailing empty cells; drop trailing empty rows too, as values.get did.
+      while (rows.length && rows[rows.length - 1].every((c) => c === "")) rows.pop();
+      out.set(title, rows);
+    }
+    return out;
+  }
+
+  private async titles(): Promise<Set<string>> {
+    const res = await withRetry(
+      () => this.api.spreadsheets.get({ spreadsheetId: this.spreadsheetId, fields: "sheets.properties(sheetId,title)" }),
+      { retryServerErrors: true, ...this.retry },
+    );
     this.sheetIds.clear();
     for (const s of res.data.sheets ?? []) this.sheetIds.set(s.properties!.title!, s.properties!.sheetId!);
-    return [...this.sheetIds.keys()];
+    return new Set(this.sheetIds.keys());
   }
 
-  async addTab(name: string, headers: string[]): Promise<void> {
-    await this.api.spreadsheets.batchUpdate({
-      spreadsheetId: this.spreadsheetId,
-      requestBody: { requests: [{ addSheet: { properties: { title: name, gridProperties: { frozenRowCount: 1 } } } }] },
-    });
-    await this.api.spreadsheets.values.update({
-      spreadsheetId: this.spreadsheetId,
-      range: `'${name}'!A1`,
-      valueInputOption: "RAW",
-      requestBody: { values: [headers] },
-    });
-    this.sheetIds.clear();
-  }
-
-  async readRows(tab: string): Promise<string[][]> {
-    const res = await this.api.spreadsheets.values.get({
-      spreadsheetId: this.spreadsheetId,
-      range: `'${tab}'!A2:Z`,
-      valueRenderOption: "UNFORMATTED_VALUE",
-    });
-    return (res.data.values ?? []).map((row) => row.map((v) => (v === null || v === undefined ? "" : String(v))));
-  }
-
-  async appendRows(tab: string, rows: string[][]): Promise<void> {
-    await this.api.spreadsheets.values.append({
-      spreadsheetId: this.spreadsheetId,
-      range: `'${tab}'!A1`,
-      valueInputOption: "RAW",
-      insertDataOption: "INSERT_ROWS",
-      requestBody: { values: rows },
-    });
-  }
-
-  async updateRow(tab: string, index: number, row: string[]): Promise<void> {
-    await this.api.spreadsheets.values.update({
-      spreadsheetId: this.spreadsheetId,
-      range: `'${tab}'!A${index + 2}`,
-      valueInputOption: "RAW",
-      requestBody: { values: [row] },
-    });
-  }
-
-  async deleteRow(tab: string, index: number): Promise<void> {
-    if (!this.sheetIds.has(tab)) await this.tabs();
-    await this.api.spreadsheets.batchUpdate({
-      spreadsheetId: this.spreadsheetId,
-      requestBody: {
-        requests: [
-          {
-            deleteDimension: {
-              range: { sheetId: this.sheetIds.get(tab)!, dimension: "ROWS", startIndex: index + 1, endIndex: index + 2 },
-            },
+  async addTabs(tabs: { name: string; headers: string[] }[]): Promise<void> {
+    if (!tabs.length) return;
+    const res = await withRetry(
+      () =>
+        this.api.spreadsheets.batchUpdate({
+          spreadsheetId: this.spreadsheetId,
+          requestBody: {
+            requests: tabs.map((t) => ({ addSheet: { properties: { title: t.name, gridProperties: { frozenRowCount: 1 } } } })),
           },
-        ],
-      },
+        }),
+      this.retry,
+    );
+    (res.data.replies ?? []).forEach((r, i) => {
+      const id = r.addSheet?.properties?.sheetId;
+      if (id !== undefined && id !== null) this.sheetIds.set(tabs[i].name, id);
     });
+    await withRetry(
+      () =>
+        this.api.spreadsheets.values.batchUpdate({
+          spreadsheetId: this.spreadsheetId,
+          requestBody: {
+            valueInputOption: "RAW",
+            data: tabs.map((t) => ({ range: `'${t.name}'!A1`, values: [t.headers] })),
+          },
+        }),
+      this.retry,
+    );
+  }
+
+  /**
+   * All changes in one spreadsheets.batchUpdate, which Google applies
+   * atomically: a record and its log row land together or not at all.
+   * Values are written as plain strings (like valueInputOption RAW).
+   */
+  async write(changes: RowWrite[]): Promise<void> {
+    if (!changes.length) return;
+    if (changes.some((c) => !this.sheetIds.has(c.tab))) await this.titles();
+    const sheetId = (tab: string) => {
+      const id = this.sheetIds.get(tab);
+      if (id === undefined) throw new Error(`No tab ${tab}`);
+      return id;
+    };
+    const requests: sheets_v4.Schema$Request[] = changes.map((c) => {
+      switch (c.kind) {
+        case "append":
+          return { appendCells: { sheetId: sheetId(c.tab), rows: c.rows.map(toCells), fields: "userEnteredValue" } };
+        case "update":
+          return {
+            updateCells: {
+              start: { sheetId: sheetId(c.tab), rowIndex: c.index + 1, columnIndex: 0 },
+              rows: [toCells(c.row)],
+              fields: "userEnteredValue",
+            },
+          };
+        case "delete":
+          return {
+            deleteDimension: {
+              range: { sheetId: sheetId(c.tab), dimension: "ROWS", startIndex: c.index + 1, endIndex: c.index + 2 },
+            },
+          };
+      }
+    });
+    await withRetry(
+      () => this.api.spreadsheets.batchUpdate({ spreadsheetId: this.spreadsheetId, requestBody: { requests } }),
+      this.retry,
+    );
   }
 }
 
-/** In-memory SheetsClient for tests and local development. */
+/** In-memory SheetsClient for tests and local development. Counts API-shaped calls. */
 export class FakeSheetsClient implements SheetsClient {
   readonly data = new Map<string, string[][]>();
+  readonly calls = { read: 0, write: 0, addTabs: 0 };
 
-  async tabs(): Promise<string[]> {
-    return [...this.data.keys()];
+  async read(tabs: string[]): Promise<Map<string, string[][]>> {
+    this.calls.read++;
+    const out = new Map<string, string[][]>();
+    for (const t of tabs) {
+      const rows = this.data.get(t);
+      if (rows) out.set(t, rows.slice(1).map((r) => [...r]));
+    }
+    return out;
   }
-  async addTab(name: string, headers: string[]): Promise<void> {
-    this.data.set(name, [[...headers]]);
+  async addTabs(tabs: { name: string; headers: string[] }[]): Promise<void> {
+    this.calls.addTabs++;
+    for (const t of tabs) this.data.set(t.name, [[...t.headers]]);
   }
-  async readRows(tab: string): Promise<string[][]> {
-    return this.tab(tab).slice(1).map((r) => [...r]);
-  }
-  async appendRows(tab: string, rows: string[][]): Promise<void> {
-    this.tab(tab).push(...rows.map((r) => [...r]));
-  }
-  async updateRow(tab: string, index: number, row: string[]): Promise<void> {
-    this.tab(tab)[index + 1] = [...row];
-  }
-  async deleteRow(tab: string, index: number): Promise<void> {
-    this.tab(tab).splice(index + 1, 1);
-  }
-  private tab(name: string): string[][] {
-    const t = this.data.get(name);
-    if (!t) throw new Error(`No tab ${name}`);
-    return t;
+  async write(changes: RowWrite[]): Promise<void> {
+    this.calls.write++;
+    for (const c of changes) if (!this.data.has(c.tab)) throw new Error(`No tab ${c.tab}`);
+    for (const c of changes) {
+      const t = this.data.get(c.tab)!;
+      if (c.kind === "append") t.push(...c.rows.map((r) => [...r]));
+      else if (c.kind === "update") t[c.index + 1] = [...c.row];
+      else t.splice(c.index + 1, 1);
+    }
   }
 }
