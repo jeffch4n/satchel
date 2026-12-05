@@ -57,6 +57,8 @@ export class PostgresAdapter implements StorageAdapter {
         data jsonb NOT NULL
       );
       CREATE INDEX IF NOT EXISTS records_type_idx ON ${this.s}.records (type);
+      CREATE INDEX IF NOT EXISTS records_message_to_idx ON ${this.s}.records ((data->>'to'))
+        WHERE type = 'message';
       CREATE TABLE IF NOT EXISTS ${this.s}.log (
         seq bigserial PRIMARY KEY,
         at timestamptz NOT NULL,

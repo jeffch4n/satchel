@@ -1,4 +1,4 @@
-import type { ContextRecord, PreferenceRecord, ThreadRecord } from "./types.js";
+import type { ContextRecord, MessageRecord, PreferenceRecord, ThreadRecord } from "./types.js";
 
 const STALE_DAYS = 14;
 
@@ -10,7 +10,7 @@ const STALE_DAYS = 14;
  */
 export function handoffText(
   records: ContextRecord[],
-  options: { threadId?: string; now?: Date } = {},
+  options: { threadId?: string; now?: Date; messages?: MessageRecord[] } = {},
 ): string {
   const now = options.now ?? new Date();
   const visible = records.filter((r) => r.sensitivity !== "private");
@@ -21,6 +21,15 @@ export function handoffText(
   const prefs = visible.filter((r): r is PreferenceRecord => r.type === "preference");
 
   const lines: string[] = [];
+  const messages = options.messages ?? [];
+  if (messages.length) {
+    lines.push(`Messages for you (${messages.length}):`);
+    for (const m of messages) {
+      const about = m.threadId ? `, about thread ${m.threadId}` : "";
+      lines.push(`- From ${m.source.agent}, ${m.createdAt.slice(0, 10)}${about} [id ${m.id}]: ${m.body}`);
+    }
+    lines.push("Tell me about these, then mark them read.", "");
+  }
   if (thread) {
     lines.push(`Continuing: ${thread.title}`, "");
     lines.push("Decided (don't reopen these):");

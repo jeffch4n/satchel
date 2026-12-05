@@ -37,7 +37,36 @@ if (pool) {
   describe.skip("postgres adapter (set DATABASE_URL to run)", () => it("skipped", () => {}));
 }
 
+describe("Google Sheets adapter", () => {
+  it("adds the Messages tab to a sheet made before messages existed", async () => {
+    const client = new FakeSheetsClient();
+    const s = new Satchel(new SheetsAdapter(client));
+    await s.init();
+    client.data.delete("Messages");
+    await s.grant({ agent: "muse", read: ["message"], write: ["message"] });
+    await s.grant({ agent: "dots", read: ["message"], write: ["message"] });
+    expect(await s.inbox("dots")).toEqual([]);
+    await s.sendMessage({ to: "dots", body: "hello" }, { agent: "muse" });
+    expect(client.data.get("Messages")?.[0]).toContain("read_by");
+    expect((await s.inbox("dots")).map((m) => m.body)).toEqual(["hello"]);
+  });
+});
+
 describe("migration", () => {
+  it("moves messages and their read state from a Sheet to another backend", async () => {
+    const sheet = new Satchel(new SheetsAdapter(new FakeSheetsClient()));
+    await sheet.init();
+    await sheet.grant({ agent: "muse", read: ["message"], write: ["message"] });
+    await sheet.grant({ agent: "dots", read: ["message"], write: ["message"] });
+    const a = await sheet.sendMessage({ to: "dots", body: "First" }, { agent: "muse" });
+    await sheet.sendMessage({ to: "*", body: "Second" }, { agent: "muse" });
+    await sheet.markRead("dots", [a.record.id]);
+    const target = new MemoryAdapter();
+    await migrate(sheet.storage, target);
+    expect(await exportFiles(target)).toEqual(await exportFiles(sheet.storage));
+    expect((await new Satchel(target).inbox("dots")).map((m) => m.body)).toEqual(["Second"]);
+  });
+
   it.skipIf(!pool)("moves a beginner's Google Sheet to Postgres with nothing lost", async () => {
     const sheet = new Satchel(new SheetsAdapter(new FakeSheetsClient()));
     await sheet.init();

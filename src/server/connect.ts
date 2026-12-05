@@ -111,7 +111,7 @@ export async function handleConnect(req: Request, deps: ConnectDeps): Promise<Re
   const satchel = new Satchel(adapter);
   await satchel.init();
   for (const agent of state.agents) {
-    await satchel.grant({ agent, read: ["preference", "memory", "thread"], write: ["memory", "thread"] });
+    await satchel.grant({ agent, read: ["preference", "memory", "thread", "message"], write: ["memory", "thread", "message"] });
   }
   await satchel.write(
     {

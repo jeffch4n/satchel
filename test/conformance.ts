@@ -7,6 +7,7 @@ import {
   StoreNotEmptyError,
   USER,
   ValidationError,
+  type MessageRecord,
   type StorageAdapter,
 } from "../src/index.js";
 
@@ -139,6 +140,11 @@ export function conformance(name: string, make: () => Promise<StorageAdapter>): 
       if (t.status !== "written") throw new Error("not written");
       await s.write({ id: t.record.id, type: "thread", open: ["Hotel"] }, { agent: "muse", ifVersion: 1 });
       await s.write({ type: "preference", title: "Price snapshot", observedAt: "2026-12-01T10:00:00.000Z", sourceUrl: "https://example.com" }, { agent: USER });
+      await s.grant({ agent: "dots", read: ["message"], write: ["message"] });
+      await s.grant({ agent: "grok", read: ["message"], write: ["message"] });
+      const sent = await s.sendMessage({ to: "dots", body: "Hotel A is booked\nconfirmation in email", threadId: t.record.id }, { agent: "grok" });
+      await s.sendMessage({ to: "grok", replyTo: sent.record.id, body: "Thanks" }, { agent: "dots" });
+      await s.markRead("dots", [sent.record.id]);
 
       const files = await exportFiles(s.storage);
       const target = await make();
@@ -148,6 +154,64 @@ export function conformance(name: string, make: () => Promise<StorageAdapter>): 
       expect(await target.readLog()).toEqual(await s.storage.readLog());
       expect(await target.getManifest()).toEqual(await s.storage.getManifest());
       await expect(importFiles(target, files)).rejects.toBeInstanceOf(StoreNotEmptyError);
+      // Inbox state survives the move.
+      const moved = new Satchel(target);
+      expect((await moved.inbox("grok")).map((m) => m.body)).toEqual(["Thanks"]);
+      expect(await moved.inbox("dots")).toEqual([]);
+    });
+
+    it("delivers messages to the addressed agent, with read state per agent and expiry", async () => {
+      let now = "2026-12-05T00:00:00.000Z";
+      const s = new Satchel(await make(), () => now);
+      await s.init();
+      for (const agent of ["muse", "dots", "grok"]) {
+        await s.grant({ agent, read: ["message"], write: ["message"] });
+      }
+      await s.grant({ agent: "reader", read: ["preference"], write: [] });
+
+      const note = await s.sendMessage({ to: "dots", body: "Jeff picked Hotel A. Please book it." }, { agent: "muse", idempotencyKey: "m1" });
+      expect(note.status).toBe("written");
+      expect(note.record).toMatchObject({ to: "dots", readBy: [], title: "Jeff picked Hotel A. Please book it.", expiresAt: "2027-01-04T00:00:00.000Z" });
+      expect((await s.sendMessage({ to: "dots", body: "Jeff picked Hotel A. Please book it." }, { agent: "muse", idempotencyKey: "m1" })).status).toBe("replayed");
+      const all = await s.sendMessage({ to: "*", body: "Trip dates moved to Apr 4", expiresInDays: 2 }, { agent: "muse" });
+
+      // Only the addressee (and the sender) can see a direct message.
+      expect((await s.inbox("dots")).map((m) => m.id)).toEqual([note.record.id, all.record.id]);
+      expect((await s.inbox("grok")).map((m) => m.id)).toEqual([all.record.id]);
+      expect(await s.inbox("muse")).toEqual([]);
+      expect(await s.get("grok", note.record.id)).toBeNull();
+      expect((await s.sent("muse")).map((m) => m.id)).toEqual([note.record.id, all.record.id]);
+
+      // Unknown recipients, editing and ungranted senders are refused.
+      await expect(s.sendMessage({ to: "siri", body: "hi" }, { agent: "muse" })).rejects.toBeInstanceOf(ValidationError);
+      await expect(s.sendMessage({ to: "reader", body: "hi" }, { agent: "muse" })).rejects.toBeInstanceOf(ValidationError);
+      await expect(s.sendMessage({ to: "muse", body: "hi" }, { agent: "reader" })).rejects.toBeInstanceOf(AccessDeniedError);
+      await expect(s.write({ id: note.record.id, type: "message", body: "changed" }, { agent: "muse", ifVersion: 1 })).rejects.toBeInstanceOf(ValidationError);
+
+      // Read state is per agent: grok reading the broadcast doesn't clear it for dots.
+      expect(await s.markRead("grok", [all.record.id, note.record.id])).toEqual({
+        marked: [all.record.id],
+        skipped: [{ id: note.record.id, reason: "not a message addressed to you" }],
+      });
+      expect((await s.inbox("dots")).map((m) => m.id)).toEqual([note.record.id, all.record.id]);
+      await s.markRead("dots", [note.record.id]);
+      await s.markRead("dots", [note.record.id]); // idempotent
+      expect((await s.inbox("dots")).map((m) => m.id)).toEqual([all.record.id]);
+      expect((await s.inbox("dots", { includeRead: true })).map((m) => m.id)).toEqual([note.record.id, all.record.id]);
+      expect(((await s.get(USER, note.record.id)) as MessageRecord).readBy).toEqual(["dots"]);
+
+      // A reply goes back to the sender by default.
+      const reply = await s.sendMessage({ replyTo: note.record.id, body: "Booked, confirmation 123" }, { agent: "dots" });
+      expect(reply.record).toMatchObject({ to: "muse", replyTo: note.record.id });
+
+      // Expired messages drop out of inboxes, then get cleared after the grace period.
+      now = "2026-12-08T00:00:00.000Z";
+      expect(await s.inbox("dots")).toEqual([]);
+      expect(await s.sweepExpiredMessages()).toBe(0);
+      now = "2027-01-08T00:00:00.000Z";
+      expect(await s.sweepExpiredMessages()).toBe(1);
+      expect(await s.get(USER, all.record.id)).toBeNull();
+      expect((await s.history(all.record.id)).map((e) => [e.action, e.agent])).toEqual([["create", "muse"], ["update", "grok"], ["delete", "satchel"]]);
     });
   });
 }

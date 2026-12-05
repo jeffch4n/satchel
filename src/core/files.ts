@@ -16,6 +16,7 @@ import {
  *   preferences/<id>.md
  *   memories/<id>.md
  *   threads/<id>.md
+ *   messages/<id>.md
  *   log/<YYYY-MM>.jsonl
  *
  * Each record is Markdown with front matter. Front-matter values are JSON,
@@ -27,12 +28,14 @@ const FOLDERS: Record<RecordType, string> = {
   preference: "preferences",
   memory: "memories",
   thread: "threads",
+  message: "messages",
 };
 
 /** Front-matter keys in the order they are written. `body` is the Markdown below. */
 const KEY_ORDER = [
   "id", "type", "title", "version", "status", "sensitivity", "source",
   "observedAt", "createdAt", "updatedAt", "kind", "decided", "open", "next",
+  "to", "replyTo", "threadId", "expiresAt", "readBy",
 ];
 
 /** JSON with keys sorted at every level, so the same data always exports to the same bytes. */

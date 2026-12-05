@@ -7,6 +7,7 @@ import {
   type LogEvent,
   type Manifest,
   type MemoryKind,
+  type MessageRecord,
   type RecordType,
   type Sensitivity,
   type Source,
@@ -15,6 +16,30 @@ import {
 
 /** The agent name used for edits the user makes themselves (app, sheet, CLI). */
 export const USER = "user";
+
+/** Writer name for housekeeping Satchel does itself, such as clearing expired messages. */
+export const SYSTEM = "satchel";
+
+/** Message `to` value that reaches every agent the user has connected. */
+export const ALL_AGENTS = "*";
+
+export const MESSAGE_DEFAULT_DAYS = 30;
+export const MESSAGE_MAX_DAYS = 90;
+/** Expired messages stay this long (hidden) before Satchel removes them. */
+export const MESSAGE_GRACE_DAYS = 30;
+export const MESSAGE_MAX_LENGTH = 4000;
+
+export interface MessageInput {
+  /** An agent name, "user", or "*" for every agent. Defaults to the sender of `replyTo`. */
+  to?: string;
+  body: string;
+  /** Short subject; defaults to the first line of the body. */
+  subject?: string;
+  replyTo?: string;
+  threadId?: string;
+  /** Days until it expires: 1 to 90, default 30. */
+  expiresInDays?: number;
+}
 
 /** Fields a writer may set. Omitted fields keep their stored value. */
 export interface RecordInput {
@@ -112,8 +137,12 @@ export class Satchel {
     const records = await this.storage.list(type);
     if (agent === USER) return records;
     const grant = await this.grantFor(agent);
+    const at = this.clock();
     return records.filter(
-      (r) => grant?.read.includes(r.type) && r.sensitivity !== "private",
+      (r) =>
+        grant?.read.includes(r.type) &&
+        r.sensitivity !== "private" &&
+        (r.type !== "message" || (canSee(r, agent) && !expired(r, at))),
     );
   }
 
@@ -122,10 +151,14 @@ export class Satchel {
     if (!record || agent === USER) return record;
     const grant = await this.grantFor(agent);
     if (!grant?.read.includes(record.type) || record.sensitivity === "private") return null;
+    if (record.type === "message" && !canSee(record, agent)) return null;
     return record;
   }
 
   async write(input: RecordInput, opts: WriteOptions): Promise<WriteResult> {
+    if (input.type === "message") {
+      throw new ValidationError("Messages are sent with sendMessage and can't be edited; send a reply instead");
+    }
     await this.checkWrite(opts.agent, input.type);
     const idempotencyKey = opts.idempotencyKey ?? ulid();
     const existing = input.id ? await this.storage.get(input.id) : null;
@@ -179,6 +212,9 @@ export class Satchel {
     const existing = await this.storage.get(id);
     if (!existing) return { status: "missing" };
     await this.checkWrite(opts.agent, existing.type);
+    if (existing.type === "message" && opts.agent !== USER && existing.source.agent !== opts.agent) {
+      throw new ValidationError("Agents can only delete messages they sent");
+    }
     const { replayed } = await this.storage.remove(id, opts.ifVersion, {
       at: this.clock(),
       action: "delete",
@@ -189,6 +225,190 @@ export class Satchel {
       idempotencyKey: opts.idempotencyKey ?? ulid(),
     });
     return { status: replayed ? "replayed" : "deleted" };
+  }
+
+  /**
+   * Leave a message in another agent's inbox (or the user's, or every
+   * agent's). It waits in the user's storage until the recipient next calls
+   * Satchel. Retrying with the same idempotency key never sends it twice.
+   */
+  async sendMessage(
+    input: MessageInput,
+    opts: { agent: string; idempotencyKey?: string },
+  ): Promise<{ status: "written" | "replayed"; record: MessageRecord }> {
+    await this.checkWrite(opts.agent, "message");
+    const body = input.body?.trim() ?? "";
+    if (!body) throw new ValidationError("A message needs a body");
+    if (body.length > MESSAGE_MAX_LENGTH) {
+      throw new ValidationError(`Messages are short notes: at most ${MESSAGE_MAX_LENGTH} characters. Put longer content in a thread and link it with threadId`);
+    }
+
+    let to = input.to;
+    if (input.replyTo) {
+      const original = await this.get(opts.agent, input.replyTo);
+      if (original?.type !== "message") throw new ValidationError(`No message ${input.replyTo} that you can read`);
+      to ??= original.source.agent;
+    }
+    if (!to) throw new ValidationError("Say who the message is for: an agent name, \"user\", or \"*\" for every agent");
+    const recipients = await this.recipients();
+    if (to !== ALL_AGENTS && to !== USER && !recipients.includes(to)) {
+      throw new ValidationError(
+        `"${to}" isn't connected to this Satchel or can't read messages. You can message: ${[...recipients, USER, ALL_AGENTS].join(", ")}`,
+      );
+    }
+    if (to === opts.agent) throw new ValidationError("That's you; pick another recipient");
+    if (input.threadId && (await this.storage.get(input.threadId))?.type !== "thread") {
+      throw new ValidationError(`No thread ${input.threadId}`);
+    }
+
+    const days = input.expiresInDays ?? MESSAGE_DEFAULT_DAYS;
+    if (!Number.isInteger(days) || days < 1 || days > MESSAGE_MAX_DAYS) {
+      throw new ValidationError(`expiresInDays must be a whole number from 1 to ${MESSAGE_MAX_DAYS}`);
+    }
+    const at = this.clock();
+    const record: MessageRecord = {
+      id: ulid(),
+      type: "message",
+      title: (input.subject?.trim() || body.split("\n")[0]).slice(0, 80),
+      body,
+      version: 1,
+      status: "suggested",
+      sensitivity: "normal",
+      source: { agent: opts.agent },
+      createdAt: at,
+      updatedAt: at,
+      to,
+      expiresAt: new Date(Date.parse(at) + days * 86_400_000).toISOString(),
+      readBy: [],
+    };
+    if (input.replyTo) record.replyTo = input.replyTo;
+    if (input.threadId) record.threadId = input.threadId;
+
+    const { record: stored, replayed } = await this.storage.put(record, 0, {
+      at,
+      action: "create",
+      recordId: record.id,
+      recordType: "message",
+      agent: opts.agent,
+      version: 1,
+      idempotencyKey: opts.idempotencyKey ?? ulid(),
+      record,
+    });
+    return { status: replayed ? "replayed" : "written", record: stored as MessageRecord };
+  }
+
+  /**
+   * Messages waiting for `agent`: addressed to it (or to every agent), not
+   * sent by it, not expired, and by default not yet marked read. Oldest first.
+   * Reading does not mark anything read; call markRead once acted on.
+   */
+  async inbox(agent: string, opts: { includeRead?: boolean } = {}): Promise<MessageRecord[]> {
+    const at = this.clock();
+    return (await this.list(agent, "message"))
+      .filter((m): m is MessageRecord => m.type === "message")
+      .filter(
+        (m) =>
+          (m.to === agent || (m.to === ALL_AGENTS && agent !== USER)) &&
+          m.source.agent !== agent &&
+          !expired(m, at) &&
+          (opts.includeRead || !m.readBy.includes(agent)),
+      );
+  }
+
+  /** Messages `agent` sent that haven't expired, with who has read them. */
+  async sent(agent: string): Promise<MessageRecord[]> {
+    return (await this.list(agent, "message")).filter(
+      (m): m is MessageRecord => m.type === "message" && m.source.agent === agent,
+    );
+  }
+
+  /**
+   * Add `agent` to each message's readBy. Read state is a set, so a version
+   * clash with another reader is retried on the fresh copy rather than
+   * reported as a conflict.
+   */
+  async markRead(
+    agent: string,
+    ids: string[],
+  ): Promise<{ marked: string[]; skipped: { id: string; reason: string }[] }> {
+    if (agent !== USER) {
+      const grant = await this.grantFor(agent);
+      if (!grant?.read.includes("message")) throw new AccessDeniedError(agent, "read", "message");
+    }
+    const marked: string[] = [];
+    const skipped: { id: string; reason: string }[] = [];
+    for (const id of ids) {
+      let done = false;
+      for (let attempt = 0; attempt < 3 && !done; attempt++) {
+        const m = await this.storage.get(id);
+        if (m?.type !== "message" || (agent !== USER && !(m.to === agent || m.to === ALL_AGENTS))) {
+          skipped.push({ id, reason: "not a message addressed to you" });
+          done = true;
+          break;
+        }
+        if (m.readBy.includes(agent)) {
+          marked.push(id);
+          done = true;
+          break;
+        }
+        const at = this.clock();
+        const next: MessageRecord = { ...m, readBy: [...m.readBy, agent], version: m.version + 1, updatedAt: at };
+        try {
+          await this.storage.put(next, m.version, {
+            at,
+            action: "update",
+            recordId: id,
+            recordType: "message",
+            agent,
+            version: next.version,
+            idempotencyKey: ulid(),
+            record: next,
+          });
+          marked.push(id);
+          done = true;
+        } catch (err) {
+          if (!(err instanceof VersionConflictError)) throw err;
+        }
+      }
+      if (!done) skipped.push({ id, reason: "busy; try again" });
+    }
+    return { marked, skipped };
+  }
+
+  /**
+   * Remove messages that expired more than MESSAGE_GRACE_DAYS ago. The log
+   * keeps them. Safe to call often; does at most `max` deletes per call so a
+   * request stays fast.
+   */
+  async sweepExpiredMessages(max = 5): Promise<number> {
+    const cutoff = new Date(Date.parse(this.clock()) - MESSAGE_GRACE_DAYS * 86_400_000).toISOString();
+    const old = (await this.storage.list("message"))
+      .filter((m): m is MessageRecord => m.type === "message" && m.expiresAt < cutoff)
+      .slice(0, max);
+    let removed = 0;
+    for (const m of old) {
+      try {
+        await this.storage.remove(m.id, m.version, {
+          at: this.clock(),
+          action: "delete",
+          recordId: m.id,
+          recordType: "message",
+          agent: SYSTEM,
+          version: m.version,
+          idempotencyKey: `expire:${m.id}`,
+        });
+        removed++;
+      } catch (err) {
+        if (!(err instanceof VersionConflictError)) throw err;
+      }
+    }
+    return removed;
+  }
+
+  /** Agents that can receive messages: those granted read on messages. */
+  async recipients(): Promise<string[]> {
+    const manifest = await this.storage.getManifest();
+    return (manifest?.grants ?? []).filter((g) => g.read.includes("message")).map((g) => g.agent);
   }
 
   /** Conflicts still waiting for the user: the stored record has not changed since. */
@@ -251,6 +471,8 @@ export class Satchel {
           next: pick(input.next, prev?.next ?? ""),
         };
       }
+      case "message":
+        throw new ValidationError("Messages are sent with sendMessage");
     }
   }
 
@@ -271,3 +493,9 @@ export class Satchel {
     return manifest;
   }
 }
+
+/** An agent sees messages sent to it, to every agent, or sent by it. */
+const canSee = (m: MessageRecord, agent: string) =>
+  m.to === agent || m.to === ALL_AGENTS || m.source.agent === agent;
+
+const expired = (m: MessageRecord, at: string) => m.expiresAt <= at;
