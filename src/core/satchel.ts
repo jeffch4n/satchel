@@ -1,4 +1,4 @@
-import { ulid } from "ulid";
+import { monotonicFactory } from "ulid";
 import { VersionConflictError, type StorageAdapter } from "./adapter.js";
 import {
   FORMAT_VERSION,
@@ -13,6 +13,9 @@ import {
   type Source,
   type Status,
 } from "./types.js";
+
+/** Ids sort in creation order, even for records made in the same millisecond. */
+const ulid = monotonicFactory();
 
 /** The agent name used for edits the user makes themselves (app, sheet, CLI). */
 export const USER = "user";
@@ -284,6 +287,7 @@ export class Satchel {
     if (input.replyTo) record.replyTo = input.replyTo;
     if (input.threadId) record.threadId = input.threadId;
 
+    const idempotencyKey = opts.idempotencyKey ?? ulid();
     const { record: stored, replayed } = await this.storage.put(record, 0, {
       at,
       action: "create",
@@ -291,10 +295,14 @@ export class Satchel {
       recordType: "message",
       agent: opts.agent,
       version: 1,
-      idempotencyKey: opts.idempotencyKey ?? ulid(),
+      idempotencyKey,
       record,
     });
-    return { status: replayed ? "replayed" : "written", record: stored as MessageRecord };
+    if (!replayed) return { status: "written", record: stored as MessageRecord };
+    // A retry: answer with the message the first attempt stored, not a new id.
+    const first = (await this.storage.readLog()).find((e) => e.idempotencyKey === idempotencyKey && e.action === "create");
+    const original = first && (await this.storage.get(first.recordId));
+    return { status: "replayed", record: (original?.type === "message" ? original : stored) as MessageRecord };
   }
 
   /**
