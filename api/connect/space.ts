@@ -1,2 +1,2 @@
-// Form to create a shared space: GET /api/connect/space
-export { GET } from "./index.js";
+// Create a shared space (Google Sheets, Postgres, or GitHub): GET & POST /api/connect/space
+export { GET, POST } from "./index.js";
