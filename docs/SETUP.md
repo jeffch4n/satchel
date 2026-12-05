@@ -6,9 +6,9 @@ Satchel is a stateless MCP + A2A bridge. Your context lives in **your own storag
 
 ## 1. Quick setup (hosted)
 
-1. Open `/api/connect`, pick the assistants you use (**Claude**, **ChatGPT**, **Muse**, **Grok**, or **Dots**), and sign in with Google.
-2. Satchel creates a spreadsheet in your Google Drive (using the narrow `drive.file` scope — it cannot see any other files in your Drive).
-3. On `/api/connect/manage`, follow the per-assistant setup card and copy your `sat1_…` key or connector URL into each assistant.
+1. In Claude, Cursor, or ChatGPT, add a remote MCP server named **Satchel** with the URL `https://<your host>/api/mcp` and no key.
+2. When the browser opens, choose **Continue with Google**. Satchel creates a spreadsheet in your Google Drive (using the narrow `drive.file` scope — it cannot see any other files in your Drive) and connects that assistant. It shows up on `/api/connect/manage` under the name the app registered with.
+3. For an assistant that asks for a key, or for **Dots** (no MCP yet), open `/api/connect`, pick it, and copy the `sat1_…` key from its card. Pasted keys keep working alongside sign-in.
 4. Use the **Test your first sync** prompt on `/api/connect/manage` to confirm your assistant is connected.
 
 ### Shared spaces
@@ -36,7 +36,11 @@ Deploy this repo to Vercel and set these environment variables:
 1. Enable **Google Sheets API** and **Google Drive API** (plus **Google Picker API** for joining shared spaces).
 2. Under **Google Auth Platform → Branding**, fill in App name, Home page, Privacy Policy (`/docs/#privacy`), and Authorized domains.
 3. Under **Audience**, click **Publish app** (switches from *Testing* to *In production*, which lifts the 7-day refresh token expiry and test-user allowlist). Attach a custom domain verified in Google Search Console to remove the "Unverified app" screen.
-4. Add `<SATCHEL_URL>/api/connect/callback` to **Authorized redirect URIs**.
+4. Add both of these to **Authorized redirect URIs**:
+   - `<SATCHEL_URL>/api/connect/callback` (the manage-page sign-in)
+   - `<SATCHEL_URL>/api/oauth/callback` (MCP sign-in from Claude, Cursor, and ChatGPT)
+
+   No new environment variables. Sign-in reuses `SATCHEL_SECRET`, `SATCHEL_URL`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET`. Until the OAuth callback is listed, pasted `sat1_` keys still work and browser sign-in from an assistant fails at Google.
 
 ---
 

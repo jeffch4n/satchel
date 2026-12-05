@@ -48,7 +48,12 @@ export interface MemoryRecord extends BaseRecord {
   kind: MemoryKind;
 }
 
-/** An active goal, in three parts. Generalizes the Relay trip card. */
+/**
+ * An active goal, in three parts. Generalizes the Relay trip card.
+ * `citations` points from a decided item back to the records it rests on,
+ * so the next agent can open the evidence instead of overwriting the conclusion.
+ * Absent on threads written before citations existed.
+ */
 export interface ThreadRecord extends BaseRecord {
   type: "thread";
   decided: string[];
@@ -56,6 +61,8 @@ export interface ThreadRecord extends BaseRecord {
   next: string;
   /** In a shared space: the memberId who owns the next step. */
   assignee?: string;
+  /** Record ids keyed by the exact decided text. Omitted when nothing is cited. */
+  citations?: Record<string, string[]>;
 }
 
 /**
@@ -113,6 +120,19 @@ export interface AgentGrant {
    * before keys could be replaced; any key for the agent works then.
    */
   tokenId?: string;
+  /**
+   * Name to show for this agent when it isn't one of the built-in assistants,
+   * for example the MCP client's own name. The hosted app sets it; the engine
+   * only stores it.
+   */
+  label?: string;
+  /**
+   * Id of the OAuth refresh token that is valid for this agent right now.
+   * Absent when the agent only uses a pasted key. Replacing or reusing a
+   * refresh token changes it. Lives in the user's manifest; the server keeps
+   * no copy. The hosted app is the only writer.
+   */
+  oauthRefreshId?: string;
   /**
    * Where to wake this agent when a message arrives for it (A2A). Optional:
    * an agent without one checks its inbox on a schedule or when the user

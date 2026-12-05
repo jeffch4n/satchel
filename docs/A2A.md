@@ -19,7 +19,7 @@ Satchel tries these in order:
 - One JSON-RPC endpoint, `<SATCHEL_URL>/api/a2a`, for protocol versions 1.0 and 0.3. The card also carries the 0.3 fields (`url`, `protocolVersion`, `preferredTransport`, `security`).
 - Bearer authentication: the agent's own Satchel credential (`sat1_…`), the same one it uses for MCP. Clients that can't set headers can use `/api/a2a/sat1_…`.
 - `pushNotifications: true`, `streaming: false`.
-- Two skills: `agent-inbox` (leave a message) and `wake-up` (register a push endpoint).
+- Three skills: `agent-inbox` (leave a message), `capture` (save suggested facts from a chunk of text), and `wake-up` (register a push endpoint).
 
 Set `SATCHEL_URL` in Vercel so the card shows the production URL.
 
@@ -49,6 +49,21 @@ Set `SATCHEL_URL` in Vercel so the card shows the production URL.
 **Task states, from the sender's side:** `SUBMITTED` until a recipient reads it, `WORKING` once read, `COMPLETED` once someone replies (the reply is `status.message`, and `history` holds the conversation). Messages can't be unsent, so `CancelTask` answers `TaskNotCancelableError`.
 
 Also supported: `GetTask`, `ListTasks` (filters by `contextId`, `status`, `statusTimestampAfter`; cursor pagination) and the push config methods below. `SendStreamingMessage` and `SubscribeToTask` answer `UnsupportedOperationError`: a serverless function can't hold a stream open, and push covers the same need. A task's `contextId` is its thread id when it has one.
+
+## Capturing facts
+
+`satchel/capture` is a Satchel extension (the same method name on 1.0 and 0.3). It is not an A2A task: it does not store a message or wake anyone. It reads `params.text` and saves a few **suggested** records in the user's private Satchel, the same way MCP `satchel_capture` does. Nothing is marked confirmed. Each record keeps a short quote of the source text, and facts already saved are skipped.
+
+```json
+{
+  "jsonrpc": "2.0", "id": 2, "method": "satchel/capture",
+  "params": { "text": "Remember that I prefer aisle seats. We decided on Hotel B.", "idempotencyKey": "conv-1" }
+}
+```
+
+The result lists `suggested`, `duplicates`, and `skipped`. Pass the same `idempotencyKey` when retrying. This endpoint only sees the private Satchel; capturing into a shared space is an MCP call, and private facts are not written there.
+
+The built-in extractor needs no model key. Set `SATCHEL_CAPTURE_LLM_URL` (and optionally `SATCHEL_CAPTURE_LLM_KEY` and `SATCHEL_CAPTURE_LLM_MODEL`) to an OpenAI-compatible chat completions endpoint to use a model. The text is sent there only when that variable is set. If the call fails, the built-in extractor runs.
 
 ## Getting woken
 

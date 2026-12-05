@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { auth as googleAuth } from "@googleapis/sheets";
 import pg from "pg";
 import type { StorageAdapter } from "../core/adapter.js";
+import { captureFacts, isCaptureSuggestion, quoteFromBody, reviewSuggestions, textLooksPrivate } from "../core/capture.js";
 import { AccessDeniedError, Satchel, USER, ValidationError } from "../core/satchel.js";
 import { PostgresAdapter } from "../adapters/postgres.js";
 import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
@@ -10,7 +11,7 @@ import type { AgentGrant, MovedTo, ThreadRecord } from "../core/types.js";
 import { openJson, openTarget, parseKeys, sealCredential, sealJson, sealTarget, type KeyRing, type StorageTarget } from "./credentials.js";
 import { checkPostgresUrl, followMove, moveStore, postgresLabel } from "./move.js";
 import { createSpace, joinSpace, leaveSpace, moveSpaceToPostgres } from "./spaces.js";
-import { agentId, agentName, agentPicker, esc, field, guideFor, listNames, page } from "./setup.js";
+import { agentId, agentName, agentPicker, esc, field, guideForGrant, listNames, page } from "./setup.js";
 
 /**
  * Browser flows for beginners, all on Google Sheets:
@@ -233,14 +234,16 @@ function agentsFrom(params: URLSearchParams | FormData): string[] {
 }
 
 /** Open a Postgres handle that closes when this request is done. */
-function openPostgres(deps: ConnectDeps, url: string, schema: string): PostgresHandle {
+type StorageDeps = Pick<ConnectDeps, "key" | "googleFromRefresh" | "postgres" | "scope">;
+
+function openPostgres(deps: StorageDeps, url: string, schema: string): PostgresHandle {
   const handle = (deps.postgres ?? nodePostgres)(url, schema);
   deps.scope?.push(() => handle.close());
   return handle;
 }
 
 /** Open any storage target a Satchel can live in. */
-async function openAny(deps: ConnectDeps, target: StorageTarget): Promise<{ adapter: StorageAdapter }> {
+async function openAny(deps: StorageDeps, target: StorageTarget): Promise<{ adapter: StorageAdapter }> {
   if (target.kind === "postgres") return { adapter: openPostgres(deps, target.url, target.schema ?? "satchel").adapter };
   return { adapter: (await deps.googleFromRefresh(target.refreshToken)).openSheet(target.spreadsheetId) };
 }
@@ -250,7 +253,7 @@ async function openAny(deps: ConnectDeps, target: StorageTarget): Promise<{ adap
  * database it moved to (`moved` says so).
  */
 async function openPrivate(
-  deps: ConnectDeps,
+  deps: StorageDeps,
   google: GoogleSession,
   spreadsheetId: string,
 ): Promise<{ satchel: Satchel; moved?: MovedTo; movedTarget?: StorageTarget }> {
@@ -264,7 +267,7 @@ async function openPrivate(
 
 /** Open a shared space, following a move to its new home when the link still points at the old one. */
 async function openLinked(
-  deps: ConnectDeps,
+  deps: StorageDeps,
   target: StorageTarget,
   memberId?: string,
 ): Promise<{ adapter: StorageAdapter; movedTarget?: string }> {
@@ -293,7 +296,7 @@ export async function handleConnect(req: Request, deps: ConnectDeps): Promise<Re
     }
     if (path.endsWith("/connect") && !url.searchParams.has("action") && !agentsFrom(url.searchParams).length) {
       if (readSession(req, scoped)) return redirect("/api/connect/manage");
-      return pickerPage(url.searchParams.has("agent") || url.searchParams.has("other") ? "Pick at least one assistant." : "");
+      return pickerPage(scoped.baseUrl, url.searchParams.has("agent") || url.searchParams.has("other") ? "Pick at least one assistant." : "");
     }
     return startSignIn(url, scoped, redirectUri);
   } catch (err) {
@@ -499,21 +502,27 @@ async function finishJoin(req: Request, deps: ConnectDeps): Promise<Response> {
 
 /**
  * Find or create the user's private Satchel sheet, and connect `agents`,
- * keeping any agent already connected as it is.
+ * keeping any agent already connected as it is (including its key). `label`
+ * is the name to show, used when an MCP client connects by OAuth.
  */
-async function setUpPrivate(deps: ConnectDeps, google: GoogleSession, agents: string[]): Promise<{ spreadsheetId: string; created: boolean }> {
+export async function connectAgents(
+  google: GoogleSession,
+  agents: { id: string; label?: string }[],
+  deps?: StorageDeps,
+): Promise<{ spreadsheetId: string; created: boolean; satchel: Satchel }> {
   const existing = await google.findPrivateSheet();
   const spreadsheetId = existing ?? (await google.createSheet("Satchel", "private"));
   if (!existing) await new Satchel(google.openSheet(spreadsheetId)).init();
   // A Satchel that moved to Postgres keeps its sheet as the way in; grants go to where it lives now.
-  const { satchel } = await openPrivate(deps, google, spreadsheetId);
+  const satchel = deps ? (await openPrivate(deps, google, spreadsheetId)).satchel : new Satchel(google.openSheet(spreadsheetId));
   await satchel.init();
   // Connecting an agent again tops its grant up to the defaults, keeping anything extra it had and its key.
   const grants = (await satchel.storage.getManifest())?.grants ?? [];
-  for (const agent of agents) {
+  for (const { id: agent, label } of agents) {
+    if (!agent || agent === USER) continue;
     const prev = grants.find((g) => g.agent === agent);
     if (!prev) {
-      await satchel.grant(newGrant(agent));
+      await satchel.grant(newGrant(agent, label));
       continue;
     }
     const union = (a: readonly string[], b: readonly string[]) => [...new Set([...b, ...a])];
@@ -521,6 +530,7 @@ async function setUpPrivate(deps: ConnectDeps, google: GoogleSession, agents: st
       ...prev,
       read: union(DEFAULT_GRANT.read, prev.read) as AgentGrant["read"],
       write: union(DEFAULT_GRANT.write, prev.write) as AgentGrant["write"],
+      ...(label ? { label } : {}),
     });
   }
   if (!existing) {
@@ -535,11 +545,26 @@ async function setUpPrivate(deps: ConnectDeps, google: GoogleSession, agents: st
       { agent: USER },
     );
   }
-  return { spreadsheetId, created: !existing };
+  return { spreadsheetId, created: !existing, satchel };
+}
+
+/** Find or create the user's private Satchel sheet, and connect `agents`. */
+async function setUpPrivate(deps: ConnectDeps, google: GoogleSession, agents: string[]): Promise<{ spreadsheetId: string; created: boolean }> {
+  return connectAgents(
+    google,
+    agents.map((id) => ({ id })),
+    deps,
+  );
 }
 
 const newKeyId = () => randomBytes(9).toString("base64url");
-const newGrant = (agent: string): AgentGrant => ({ agent, read: [...DEFAULT_GRANT.read], write: [...DEFAULT_GRANT.write], tokenId: newKeyId() });
+const newGrant = (agent: string, label?: string): AgentGrant => ({
+  agent,
+  read: [...DEFAULT_GRANT.read],
+  write: [...DEFAULT_GRANT.write],
+  tokenId: newKeyId(),
+  ...(label ? { label } : {}),
+});
 
 /** A key for this agent's current grant. Every key minted for the same key id is equivalent. */
 function mintKey(deps: ConnectDeps, session: Session, grant: AgentGrant, storage?: StorageTarget): string {
@@ -556,10 +581,12 @@ function mintKey(deps: ConnectDeps, session: Session, grant: AgentGrant, storage
   );
 }
 
-function pickerPage(error = ""): Response {
+function pickerPage(baseUrl: string, error = ""): Response {
+  const endpoint = `${baseUrl}/api/mcp`;
   return html(`
     <h1>Connect your assistants</h1>
-    <p class="lede">Pick the assistants you use. Each one gets its own key, so you can see who wrote what and disconnect any of them later.</p>
+    <div class="callout ok"><p><strong>Connecting Claude, Cursor, or ChatGPT?</strong> Skip this form. Add <code>${esc(endpoint)}</code> as a remote MCP server and sign in with Google when the browser opens. The assistant then shows up on <a href="/api/connect/manage">Your Satchel</a> under its own name.</p></div>
+    <p class="lede">Use this form when an assistant asks for a key, or for Dots, which doesn't support MCP yet. Each one gets its own key, so you can see who wrote what and disconnect any of them later.</p>
     ${error ? `<div class="callout warn"><p>${esc(error)}</p></div>` : ""}
     <form method="get" action="/api/connect">
       ${agentPicker({ checked: SUGGESTED_AGENTS })}
@@ -631,7 +658,7 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
 
   const cards = await Promise.all(
     manifest.grants.map(async (grant) => {
-      const guide = guideFor(grant.agent);
+      const guide = guideForGrant(grant.agent, grant.label);
       const key = mintKey(deps, session, grant, movedTarget);
       let handoff: string | undefined;
       if (guide.method === "paste") {
@@ -642,8 +669,9 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
       const a = esc(grant.agent);
       const seen = lastSeen.get(grant.agent);
       const seenBadge = seen ? `<span class="badge ok">Active ${esc(relativeTime(seen))}</span>` : "";
+      const signedIn = grant.oauthRefreshId ? `<span class="badge ok">Signed in</span>` : "";
       return `<details class="agent" id="agent-${a}"${open ? " open" : ""}>
-        <summary><h3>${esc(guide.name)}<span class="badge${added.has(grant.agent) ? " new" : ""}">${added.has(grant.agent) ? "New" : guide.method === "paste" ? "Copy-paste" : "MCP"}</span>${seenBadge}</h3></summary>
+        <summary><h3>${esc(guide.name)}<span class="badge${added.has(grant.agent) ? " new" : ""}">${added.has(grant.agent) ? "New" : guide.method === "paste" ? "Copy-paste" : "MCP"}</span>${signedIn}${seenBadge}</h3></summary>
         <div class="body">
           ${guide.steps({ endpoint, key, urlOnly: `${endpoint}/${key}`, handoff, id: grant.agent })}
           <p class="access">${esc(accessText(grant))}</p>
@@ -831,11 +859,41 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
         .join("")}</div>`
     : `<p class="muted">No recent writes yet.</p>`;
 
+  const suggestions = allRecords
+    .filter(isCaptureSuggestion)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, 30);
+  const suggestionsHtml = suggestions.length
+    ? `<h2>Suggestions to review</h2>
+       <p class="small">An assistant captured these from a conversation. They stay suggestions until you confirm them. Dismissing removes them from your storage.</p>
+       <form method="post" action="/api/connect/manage" class="card">
+         <input type="hidden" name="action" value="review-suggestions">
+         ${suggestions
+           .map((s) => {
+             const quote = quoteFromBody(s.body) ?? "";
+             return `<label class="suggest">
+               <span class="suggest-row"><input type="checkbox" name="ids" value="${esc(s.id)}" checked>
+                 <strong>${esc(s.title)}</strong>
+                 <span class="badge">${esc(s.type)}</span>
+                 ${s.sensitivity === "private" ? `<span class="badge">private</span>` : ""}
+                 <span class="small">${esc(s.source.agent)} · ${esc(relativeTime(s.updatedAt))}</span>
+               </span>
+               ${quote ? `<span class="small">From the conversation: ${esc(quote)}</span>` : ""}
+             </label>`;
+           })
+           .join("")}
+         <div class="actions">
+           <button name="decision" value="confirm">Confirm selected</button>
+           <button name="decision" value="dismiss" class="danger">Dismiss selected</button>
+         </div>
+       </form>`
+    : "";
+
   const threads: ThreadRecord[] = [];
   for (const r of allRecords) {
-    if (r.type === "thread" && threads.length < 4) threads.push(r);
+    if (r.type === "thread" && !isCaptureSuggestion(r) && threads.length < 4) threads.push(r);
   }
-  const prefs = allRecords.filter((r) => r.type === "preference").slice(0, 8);
+  const prefs = allRecords.filter((r) => r.type === "preference" && !isCaptureSuggestion(r)).slice(0, 8);
   const contextHtml =
     threads.length || prefs.length
       ? `<div class="context-grid">
@@ -868,6 +926,7 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
      ${notice ? `<div class="callout warn"><p>${esc(notice)}</p></div>` : ""}
      ${storageSection(moved)}
      ${conflictsHtml}
+     ${suggestionsHtml}
      ${firstSyncHtml}
      <h2>Your assistants</h2>
      ${cards.length ? cards.join("") : `<p class="muted">No assistants connected yet. Add one below.</p>`}
@@ -980,13 +1039,23 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
           status: p.status,
           sensitivity: p.sensitivity,
           ...(p.type === "memory" ? { kind: p.kind } : {}),
-          ...(p.type === "thread" ? { decided: p.decided, open: p.open, next: p.next, assignee: p.assignee } : {}),
+          ...(p.type === "thread" ? { decided: p.decided, open: p.open, next: p.next, assignee: p.assignee, citations: p.citations ?? {} } : {}),
         },
         { agent: USER, ifVersion: current?.version ?? 0, confirmedBy: p.status === "confirmed" ? "user" : undefined },
       );
       return back({ ok: `Accepted proposed version of "${p.title}".` });
     }
     return back();
+  }
+  if (action === "review-suggestions") {
+    const decision = String(form.get("decision") ?? "");
+    if (decision !== "confirm" && decision !== "dismiss") return back();
+    const ids = form.getAll("ids").map((value) => String(value)).filter(Boolean);
+    if (!ids.length) return back({ notice: "Select at least one suggestion." });
+    const result = await reviewSuggestions(satchel, ids, decision);
+    const verb = decision === "confirm" ? "Confirmed" : "Dismissed";
+    const extra = result.skipped.length ? ` ${result.skipped.length} left unchanged.` : "";
+    return back({ ok: `${verb} ${result.done.length} suggestion${result.done.length === 1 ? "" : "s"}.${extra}` });
   }
   if (action === "undo-event") {
     const recordId = String(form.get("recordId") ?? "");
@@ -1007,7 +1076,7 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
         status: r.status,
         sensitivity: r.sensitivity,
         ...(r.type === "memory" ? { kind: r.kind } : {}),
-        ...(r.type === "thread" ? { decided: r.decided, open: r.open, next: r.next, assignee: r.assignee } : {}),
+        ...(r.type === "thread" ? { decided: r.decided, open: r.open, next: r.next, assignee: r.assignee, citations: r.citations ?? {} } : {}),
       },
       { agent: USER, ifVersion: current.version, confirmedBy: r.status === "confirmed" ? "user" : undefined },
     );
@@ -1016,7 +1085,7 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
   const agent = agentId(String(form.get("agent") ?? "")) ?? "";
   const grant = manifest.grants.find((g) => g.agent === agent);
   if (!grant) return back({ notice: "That assistant isn't connected." });
-  const name = agentName(agent);
+  const name = grant.label || agentName(agent);
   if (action === "replace") {
     await satchel.grant({ ...grant, tokenId: newKeyId() });
     return back({ show: agent, ok: `${name} has a new key. The old one stopped working, so paste the new one into ${name}.` });
@@ -1028,13 +1097,27 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
   if (action === "note") {
     const text = String(form.get("text") ?? "").trim().slice(0, 4000);
     if (!text) return back({ show: agent });
+    try {
+      const captured = await captureFacts(satchel, { text }, { agent });
+      const saved = captured.items.filter((item) => item.status === "suggested").length;
+      const duplicates = captured.items.some((item) => item.status === "duplicate");
+      if (saved > 0 || duplicates) {
+        const ok = saved
+          ? `Saved ${saved} suggestion${saved === 1 ? "" : "s"} from ${name}. Confirm or dismiss them below.`
+          : `${name}'s note is already in Satchel.`;
+        return back({ show: agent, ok });
+      }
+    } catch (err) {
+      if (!(err instanceof AccessDeniedError) && !(err instanceof ValidationError)) throw err;
+    }
     const firstLine = text.split("\n")[0].replace(/^[#*\s-]+/, "").trim();
     const title = (firstLine.length > 80 ? `${firstLine.slice(0, 77)}…` : firstLine) || `Note from ${name}`;
+    const sensitivity = textLooksPrivate(text) ? "private" as const : "normal" as const;
     try {
-      await satchel.write({ type: "memory", kind: "semantic", title, body: text }, { agent });
+      await satchel.write({ type: "memory", kind: "semantic", title, body: text, sensitivity }, { agent });
     } catch (err) {
       if (!(err instanceof AccessDeniedError)) throw err;
-      await satchel.write({ type: "memory", kind: "semantic", title, body: `From ${name}:\n\n${text}` }, { agent: USER });
+      await satchel.write({ type: "memory", kind: "semantic", title, body: `From ${name}:\n\n${text}`, sensitivity }, { agent: USER });
     }
     return back({ show: agent, ok: `Saved ${name}'s note to Satchel. Your other assistants will see it.` });
   }

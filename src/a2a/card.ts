@@ -73,6 +73,17 @@ export function agentCard(baseUrl: string) {
         outputModes: ["text/plain"],
       },
       {
+        id: "capture",
+        name: "Capture facts from a conversation",
+        description:
+          "Call satchel/capture with { text } and Satchel saves a few suggested records from that text in the user's private Satchel. " +
+          "They stay suggested until the user confirms them. Nothing is marked confirmed. Use MCP to capture into a shared space.",
+        tags: ["context", "memory", "capture"],
+        examples: ['satchel/capture { "text": "Remember that I prefer aisle seats. We decided on Hotel B." }'],
+        inputModes: ["text/plain", "application/json"],
+        outputModes: ["application/json"],
+      },
+      {
         id: "wake-up",
         name: "Wake me when a message arrives",
         description:
