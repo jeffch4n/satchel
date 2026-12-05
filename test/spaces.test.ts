@@ -1,0 +1,236 @@
+import { randomBytes } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import pg from "pg";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  createPostgresMember,
+  createSpace,
+  dropPostgresMember,
+  FakeSheetsClient,
+  handleMcpRequest,
+  joinSpace,
+  leaveSpace,
+  PostgresAdapter,
+  Satchel,
+  sealCredential,
+  sealTarget,
+  SheetsAdapter,
+  USER,
+  ValidationError,
+  type HandlerDeps,
+  type StorageTarget,
+} from "../src/index.js";
+
+const key = randomBytes(32);
+const AGENT_GRANT = { read: ["preference", "memory", "thread", "message"], write: ["preference", "memory", "thread", "message"] } as const;
+
+/** Jeff and Alex each have a private Satchel; Jeff creates "Home" and Alex joins. */
+async function household() {
+  const sheets = new Map<string, FakeSheetsClient>([["jeff", new FakeSheetsClient()], ["alex", new FakeSheetsClient()], ["home", new FakeSheetsClient()]]);
+  const opened: string[] = [];
+  const wakes: { url: string; body: unknown }[] = [];
+  const adapter = (id: string) => new SheetsAdapter(sheets.get(id)!);
+  const target = (id: string, who: string): StorageTarget => ({ kind: "google-sheets", spreadsheetId: id, refreshToken: `rt-${who}` });
+
+  const jeff = new Satchel(adapter("jeff"));
+  const alex = new Satchel(adapter("alex"));
+  for (const s of [jeff, alex]) {
+    await s.init();
+    for (const agent of ["muse", "grok"]) await s.grant({ agent, ...AGENT_GRANT, read: [...AGENT_GRANT.read], write: [...AGENT_GRANT.write] });
+  }
+  await jeff.write({ type: "preference", title: "Jeff's passport renewal is due" }, { agent: USER });
+  await jeff.write({ type: "preference", title: "Gift idea for Alex: a pottery class" }, { agent: USER });
+
+  const link = await createSpace({ priv: jeff, key, spaceName: "Home", yourName: "Jeff", space: { adapter: adapter("home"), target: target("home", "jeff") } });
+  await joinSpace({ priv: alex, key, yourName: "Alex", space: { adapter: adapter("home"), target: target("home", "alex") } });
+
+  const deps: HandlerDeps = {
+    key,
+    openStorage: async (t) => {
+      if (t.kind !== "google-sheets") throw new Error("unexpected");
+      opened.push(`${t.spreadsheetId}:${t.refreshToken}`);
+      return { adapter: adapter(t.spreadsheetId) };
+    },
+    resolve: async () => ["93.184.216.34"],
+    fetch: (async (url: string | URL, init?: RequestInit) => {
+      wakes.push({ url: String(url), body: JSON.parse(String(init?.body ?? "null")) });
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch,
+  };
+  const connect = async (who: "jeff" | "alex", agent: string) => {
+    const cred = sealCredential({ v: 1, agent, storage: target(who, who), iat: "2026-12-05T00:00:00Z" }, key);
+    const transport = new StreamableHTTPClientTransport(new URL("https://satchel.test/api/mcp"), {
+      fetch: (input, init) => handleMcpRequest(new Request(input, init), deps),
+      requestInit: { headers: { Authorization: `Bearer ${cred}` } },
+    });
+    const client = new Client({ name: `${who}-${agent}`, version: "1.0.0" });
+    await client.connect(transport);
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = (await client.callTool({ name, arguments: args })) as { content: { text: string }[]; isError?: boolean };
+      return { text: res.content[0].text, isError: !!res.isError, json: () => JSON.parse(res.content[0].text) };
+    };
+    return call;
+  };
+  return { jeff, alex, link, home: new Satchel(adapter("home")), connect, opened, sheets, wakes };
+}
+
+describe("shared spaces", () => {
+  it("lets Jeff's Muse leave Alex a message that only reaches Alex's assistants", async () => {
+    const { connect, home, opened } = await household();
+    const jeffMuse = await connect("jeff", "muse");
+    const alexMuse = await connect("alex", "muse");
+    const alexGrok = await connect("alex", "grok");
+
+    const spaces = (await jeffMuse("satchel_spaces")).json();
+    expect(spaces.map((s: { name: string; kind: string }) => [s.name, s.kind])).toEqual([["Your own context", "private"], ["Home", "shared"]]);
+    expect(spaces[1].members.map((m: { name: string }) => m.name)).toEqual(["Jeff", "Alex"]);
+    expect(spaces[1].canWrite).toContain("message");
+
+    const sent = await jeffMuse("satchel_send_message", { space: "Home", to: "Alex", body: "Can you do pediatrician pickup Thursday at 4?" });
+    expect(sent.isError).toBe(false);
+    expect(sent.json().message.source.agent).toMatch(/^mem_.+\/muse$/);
+
+    const handoff = (await alexMuse("satchel_handoff")).text;
+    expect(handoff).toContain("## Your own context");
+    expect(handoff).toContain("## Home (shared space with Jeff");
+    expect(handoff).toContain("From Jeff's muse");
+    expect(handoff).toContain("pediatrician pickup");
+    // Alex's assistants never see Jeff's private context.
+    expect(handoff).not.toContain("passport");
+    expect(handoff).not.toContain("pottery");
+    expect(JSON.stringify((await alexMuse("satchel_list")).json())).not.toContain("pottery");
+
+    // Read state is per assistant: Alex's Grok still has it after Muse marks it read.
+    const id = sent.json().message.id;
+    expect((await alexMuse("satchel_mark_read", { ids: [id] })).json().marked).toEqual([id]);
+    expect((await alexMuse("satchel_inbox")).json().messages).toEqual([]);
+    expect((await alexGrok("satchel_inbox")).json().messages.map((m: { id: string; space: string }) => [m.id, m.space])).toEqual([[id, (await home.manifest()).space!.id]]);
+
+    // Jeff sees who has read it.
+    const outbox = (await jeffMuse("satchel_inbox", { sent: true, space: "home" })).json();
+    expect(outbox.messages[0].readBy).toEqual([expect.stringMatching(/^mem_.+\/muse$/)]);
+
+    // Each person reaches the shared sheet with their own Google access.
+    expect(opened).toContain("home:rt-jeff");
+    expect(opened).toContain("home:rt-alex");
+  });
+
+  it("wakes the recipient with the endpoint registered in the shared space's own manifest", async () => {
+    const { connect, home, alex, wakes } = await household();
+    const alexMuse = await connect("alex", "muse");
+    const jeffMuse = await connect("jeff", "muse");
+
+    const added = (await alexMuse("satchel_wake_setup", { action: "add", space: "Home", url: "https://alex-muse.example/wake", token: "t0k" })).json();
+    expect(added.status).toBe("added");
+    expect(wakes.map((w) => w.url)).toEqual(["https://alex-muse.example/wake"]); // the test wake-up
+    const alexId = (await alex.manifest()).owner!.memberId;
+    const entry = (await home.manifest()).grants.find((g) => g.agent === `${alexId}/muse`);
+    expect(entry?.wake?.[0].url).toBe("https://alex-muse.example/wake");
+    expect(JSON.stringify(await home.manifest())).not.toContain("t0k"); // sealed
+    // Nothing was registered in Alex's private Satchel.
+    expect((await alex.manifest()).grants.find((g) => g.agent === "muse")?.wake).toBeUndefined();
+
+    const sent = (await jeffMuse("satchel_send_message", { space: "Home", to: "Alex", body: "Pickup Thursday at 4?" })).json();
+    expect(sent.delivery.woken).toEqual(["Alex's muse"]);
+    expect(sent.delivery.note).toContain("Woke Alex's muse");
+    expect(wakes).toHaveLength(2);
+    expect(JSON.stringify(wakes[1].body)).toContain("Pickup Thursday");
+
+    // Alex's Grok has no endpoint: a message to it waits, by name.
+    const toGrok = (await jeffMuse("satchel_send_message", { space: "Home", to: "Alex/grok", body: "FYI" })).json();
+    expect(toGrok.delivery.waiting).toEqual(["Alex's grok"]);
+  });
+
+  it("keeps writes private unless a space is named, and refuses private records in a shared space", async () => {
+    const { connect, jeff, home } = await household();
+    const muse = await connect("jeff", "muse");
+    const wrote = (await muse("satchel_write", { type: "preference", title: "Likes jazz" })).json();
+    expect(wrote.record.space).toBe("private");
+    expect((await jeff.list(USER)).map((r) => r.title)).toContain("Likes jazz");
+    expect((await home.list(USER)).map((r) => r.title)).not.toContain("Likes jazz");
+
+    const refused = await muse("satchel_write", { space: "Home", type: "preference", title: "Bank PIN", sensitivity: "private" });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("can't hold private records");
+
+    const thread = await muse("satchel_write", { space: "Home", type: "thread", title: "Pediatrician", next: "Book the 4pm slot", assignee: "Alex" });
+    expect(thread.isError).toBe(false);
+    const alexMuse = await connect("alex", "muse");
+    expect((await alexMuse("satchel_handoff", { space: "Home" })).text).toContain("Next step (Alex): Book the 4pm slot");
+    expect((await muse("satchel_write", { space: "Home", type: "thread", title: "x", assignee: "Sam" })).text).toContain('No member "Sam"');
+  });
+
+  it("cuts off a removed member's assistants and lets a member leave", async () => {
+    const { connect, home, alex, link } = await household();
+    await home.write({ type: "preference", title: "No peanuts in the house" }, { agent: USER });
+    const alexMuse = await connect("alex", "muse");
+    expect((await alexMuse("satchel_list", { space: "Home" })).json().map((r: { title: string }) => r.title)).toEqual(["No peanuts in the house"]);
+
+    const alexId = (await alex.manifest()).owner!.memberId;
+    await home.removeMember(alexId);
+    expect((await alexMuse("satchel_list", { space: "Home" })).json()).toEqual([]);
+    expect((await alexMuse("satchel_write", { space: "Home", type: "preference", title: "x" })).isError).toBe(true);
+
+    await expect(home.removeMember((await home.manifest()).members![0].memberId)).rejects.toBeInstanceOf(ValidationError);
+    await leaveSpace({ priv: alex, spaceId: link.id, key });
+    expect((await alex.manifest()).spaces).toEqual([]);
+    expect((await alexMuse("satchel_spaces")).json()).toHaveLength(1);
+  });
+
+  it("reports a space it can't open without failing the rest", async () => {
+    const { connect, jeff, sheets } = await household();
+    await jeff.linkSpace({ id: "spc_gone", name: "Old trip", target: sealTarget({ kind: "google-sheets", spreadsheetId: "missing", refreshToken: "rt" }, key), joinedAt: "" });
+    sheets.set("missing", new FakeSheetsClient()); // exists but has no manifest: treated as moved or deleted
+    const muse = await connect("jeff", "muse");
+    const handoff = (await muse("satchel_handoff")).text;
+    expect(handoff).toContain("## Your own context");
+    expect(handoff).toContain("Couldn't open this space");
+  });
+
+  it("gives readers read-only access and lets members address each other by name", async () => {
+    const { home, alex } = await household();
+    const alexId = (await alex.manifest()).owner!.memberId;
+    const [owner] = (await home.manifest()).members!;
+    await home.addMember({ memberId: alexId, name: "Alex" }, "reader");
+    await expect(home.write({ type: "thread", title: "x" }, { agent: `${alexId}/muse` })).rejects.toThrow();
+    expect((await home.sendMessage({ to: "alex/muse", body: "FYI" }, { agent: `${owner.memberId}/grok` })).record.to).toBe(`${alexId}/muse`);
+    expect((await home.sendMessage({ to: "all", body: "Dinner at 7" }, { agent: `${owner.memberId}/grok` })).record.to).toBe("all");
+    expect((await home.inbox(`${alexId}/grok`)).map((m) => m.body)).toEqual(["Dinner at 7"]);
+    await expect(home.sendMessage({ to: "user", body: "?" }, { agent: `${owner.memberId}/grok` })).rejects.toBeInstanceOf(ValidationError);
+  });
+});
+
+const url = process.env.DATABASE_URL;
+describe.skipIf(!url)("Postgres shared space logins", () => {
+  it("gives a member a login limited to the space's schema, and can drop it", async () => {
+    const pool = new pg.Pool({ connectionString: url });
+    const schema = `space_${Date.now()}`;
+    try {
+      const owner = new PostgresAdapter({ connection: pool, schema });
+      const ownerSatchel = new Satchel(owner);
+      await ownerSatchel.initShared({ name: "Home" }, { memberId: "mem_A", name: "Jeff" });
+      const member = await createPostgresMember({ ownerUrl: url!, schema, query: (sql) => pool.query(sql) });
+      expect(member.url).toContain(member.role);
+
+      const asMember = new PostgresAdapter({ connection: member.url, schema });
+      const space = new Satchel(asMember);
+      await space.addMember({ memberId: "mem_B", name: "Alex" }, "editor");
+      await space.sendMessage({ to: "mem_A", body: "hi" }, { agent: "mem_B/muse" });
+      expect((await ownerSatchel.inbox("mem_A/muse")).map((m) => m.body)).toEqual(["hi"]);
+      // The log is append-only for members.
+      const memberPool = new pg.Pool({ connectionString: member.url });
+      await expect(memberPool.query(`DELETE FROM "${schema}".log`)).rejects.toThrow(/permission denied/);
+      await memberPool.end();
+      await asMember.close();
+
+      await dropPostgresMember({ schema, role: member.role, query: (sql) => pool.query(sql) });
+      const gone = new pg.Pool({ connectionString: member.url });
+      await expect(gone.query("SELECT 1")).rejects.toThrow();
+      await gone.end();
+    } finally {
+      await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      await pool.end();
+    }
+  });
+});

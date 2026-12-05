@@ -48,7 +48,7 @@ export const HEADERS: Record<keyof typeof TABS, string[]> = {
   manifest: ["key", "value"],
   preference: COMMON,
   memory: [...COMMON, "kind"],
-  thread: [...COMMON, "decided", "still_open", "next_step"],
+  thread: [...COMMON, "decided", "still_open", "next_step", "assignee"],
   message: [...COMMON, "to", "reply_to", "thread_id", "expires_at", "read_by"],
   log: ["at", "action", "record_id", "record_type", "agent", "version", "idempotency_key", "record_json"],
 };
@@ -63,7 +63,7 @@ function recordToRow(r: ContextRecord): string[] {
     r.source.agent, r.source.url ?? "", r.observedAt ?? "", r.createdAt, r.updatedAt,
   ];
   if (r.type === "memory") row.push(r.kind);
-  if (r.type === "thread") row.push(joinLines(r.decided), joinLines(r.open), r.next);
+  if (r.type === "thread") row.push(joinLines(r.decided), joinLines(r.open), r.next, r.assignee ?? "");
   if (r.type === "message") row.push(r.to, r.replyTo ?? "", r.threadId ?? "", r.expiresAt, joinLines(r.readBy));
   return row;
 }
@@ -87,8 +87,11 @@ function rowToRecord(type: RecordType, row: string[]): ContextRecord {
       return { ...base, type };
     case "memory":
       return { ...base, type, kind: (cell(11) || "semantic") as MemoryKind };
-    case "thread":
-      return { ...base, type, decided: splitLines(cell(11)), open: splitLines(cell(12)), next: cell(13) };
+    case "thread": {
+      const t = { ...base, type, decided: splitLines(cell(11)), open: splitLines(cell(12)), next: cell(13) };
+      if (cell(14)) Object.assign(t, { assignee: cell(14) });
+      return t;
+    }
     case "message": {
       const m = { ...base, type, to: cell(11), expiresAt: cell(14), readBy: splitLines(cell(15)) };
       if (cell(12)) Object.assign(m, { replyTo: cell(12) });

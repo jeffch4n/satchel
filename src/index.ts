@@ -7,6 +7,8 @@ export * from "./core/handoff.js";
 export * from "./server/credentials.js";
 export * from "./server/handler.js";
 export * from "./server/connect.js";
+export * from "./server/spaces.js";
+export { PRIVATE_SPACE, type SpaceHandle } from "./server/tools.js";
 export { buildMcpServer } from "./server/tools.js";
 export { MemoryAdapter } from "./adapters/memory.js";
 export { PostgresAdapter, type PostgresOptions } from "./adapters/postgres.js";

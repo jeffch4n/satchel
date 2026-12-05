@@ -4,8 +4,8 @@ import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel } from "../core/satchel.js";
 import { PostgresAdapter } from "../adapters/postgres.js";
 import { GoogleSheetsClient, SheetsAdapter } from "../adapters/sheets.js";
-import { InvalidCredentialError, openCredential, parseKey, type StorageTarget } from "./credentials.js";
-import { buildMcpServer } from "./tools.js";
+import { InvalidCredentialError, openCredential, openTarget, parseKey, type StorageTarget } from "./credentials.js";
+import { buildMcpServer, type SpaceHandle } from "./tools.js";
 
 export interface OpenedStorage {
   adapter: StorageAdapter;
@@ -72,9 +72,11 @@ export async function handleMcpRequest(req: Request, deps: HandlerDeps): Promise
   }
 
   const storage = await deps.openStorage(cred.storage);
+  const opened: OpenedStorage[] = [storage];
   try {
     const satchel = new Satchel(storage.adapter);
-    const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve } });
+    const shared = await sharedSpaces(satchel, cred.agent, deps, opened);
+    const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless
       enableJsonResponse: true,
@@ -86,6 +88,41 @@ export async function handleMcpRequest(req: Request, deps: HandlerDeps): Promise
     await server.close();
     return new Response(body || null, { status: res.status, headers: res.headers });
   } finally {
-    await storage.close?.();
+    await Promise.all(opened.map((s) => s.close?.().catch(() => undefined)));
   }
+}
+
+/**
+ * The shared spaces this user joined, listed in their private manifest. Each
+ * opens only if a tool call needs it, with this member's own access for that
+ * space, so one space's credentials can never reach another.
+ */
+async function sharedSpaces(
+  priv: Satchel,
+  agent: string,
+  deps: HandlerDeps,
+  opened: OpenedStorage[],
+): Promise<SpaceHandle[]> {
+  const manifest = await priv.storage.getManifest();
+  const memberId = manifest?.owner?.memberId;
+  if (!memberId || !manifest?.spaces?.length) return [];
+  return manifest.spaces.map((link) => {
+    let opening: Promise<Satchel> | undefined;
+    return {
+      id: link.id,
+      name: link.name,
+      kind: "shared" as const,
+      agent: `${memberId}/${agent}`,
+      open: () =>
+        (opening ??= (async () => {
+          const target = openTarget(link.target, deps.key);
+          if (!target) throw new Error("This space's access can't be read; join it again");
+          const storage = await deps.openStorage(target);
+          opened.push(storage);
+          const space = await storage.adapter.getManifest();
+          if (space?.space?.id !== link.id) throw new Error("This space was moved or deleted");
+          return new Satchel(storage.adapter);
+        })()),
+    };
+  });
 }

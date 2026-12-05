@@ -1,8 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { handoffText } from "../core/handoff.js";
-import { Satchel, type RecordInput } from "../core/satchel.js";
-import type { ContextRecord } from "../core/types.js";
+import { memberOf, Satchel, type RecordInput } from "../core/satchel.js";
+import type { ContextRecord, Manifest, MessageRecord, RecordType, SpaceKind } from "../core/types.js";
 import { addWake, describeDelivery, listWake, publicView, removeWake, testWake, wakeRecipients, type WakeDeps } from "../a2a/wake.js";
 
 const json = (value: unknown) => ({
@@ -13,20 +13,85 @@ const fail = (message: string) => ({
   isError: true,
 });
 
-/** What agents see of a record: no internal source bookkeeping beyond who wrote it. */
-const view = (r: ContextRecord) => r;
+/** The id of the user's own Satchel in tool arguments and results. */
+export const PRIVATE_SPACE = "private";
+
+/**
+ * One store an agent can reach in this request: the user's own Satchel, or a
+ * shared space they joined. Shared spaces open only when a call needs them.
+ */
+export interface SpaceHandle {
+  id: string;
+  name: string;
+  kind: SpaceKind;
+  /** This agent's writer name in the space: "muse" privately, "mem_A/muse" in a shared space. */
+  agent: string;
+  open(): Promise<Satchel>;
+}
 
 const TYPE = z.enum(["preference", "memory", "thread", "message"]);
 const WRITE_TYPE = z.enum(["preference", "memory", "thread"]);
+const SPACE = z
+  .string()
+  .optional()
+  .describe('A space id or name from satchel_spaces. Leave out for the user\'s own private context');
 
 /**
  * Build the MCP server for one agent. A new one is built per request: the
  * function is stateless, and the agent identity comes from its credential,
  * never from tool arguments.
+ *
+ * `spaces[0]` is always the user's private Satchel. Writes go there unless
+ * the agent names a shared space; nothing is ever copied between spaces.
  */
-export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: WakeDeps } = {}): McpServer {
+export function buildMcpServer(
+  privateSatchel: Satchel,
+  agent: string,
+  opts: { wake?: WakeDeps; shared?: SpaceHandle[] } = {},
+): McpServer {
+  const shared = opts.shared ?? [];
+  const spaces: SpaceHandle[] = [
+    { id: PRIVATE_SPACE, name: "Your own context", kind: "private", agent, open: async () => privateSatchel },
+    ...shared,
+  ];
+  const hasShared = shared.length > 0;
+
+  const pick = (space?: string): SpaceHandle => {
+    if (!space) return spaces[0];
+    const key = space.trim().toLowerCase();
+    const found = spaces.find((s) => s.id.toLowerCase() === key || s.name.toLowerCase() === key);
+    if (!found) throw new Error(`No space "${space}". Spaces: ${spaces.map((s) => `${s.name} (${s.id})`).join(", ")}`);
+    return found;
+  };
+
+  /** Run `fn` on the named space, or on every space; a space that fails is reported, not fatal. */
+  const across = async <T>(space: string | undefined, fn: (h: SpaceHandle, s: Satchel) => Promise<T>) => {
+    const targets = space ? [pick(space)] : spaces;
+    const results = await Promise.all(
+      targets.map(async (h) => {
+        try {
+          return { h, value: await fn(h, await h.open()) };
+        } catch (err) {
+          if (space) throw err;
+          return { h, error: (err as Error).message };
+        }
+      }),
+    );
+    return results;
+  };
+
+  const tag = (h: SpaceHandle) => (r: ContextRecord) => (hasShared ? { ...r, space: h.id } : r);
+
+  const namer = (manifest: Manifest) => (who: string) => {
+    const memberId = memberOf(who) ?? who;
+    const member = manifest.members?.find((m) => m.memberId === memberId);
+    if (!member) return who;
+    const sub = memberOf(who) ? who.slice(memberId.length + 1) : undefined;
+    return sub ? `${member.name}'s ${sub}` : member.name;
+  };
+
   const server = new McpServer(
-    { name: "satchel", version: "0.1.0" },
+    { name: "satchel", version: "0.2.0" },
     {
       instructions:
         "Satchel is the user's own shared context across their AI assistants. " +
@@ -37,7 +102,36 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
         "then call satchel_mark_read. Use satchel_send_message to leave a note for another assistant. " +
         "Never put anything in a message the user hasn't agreed to pass on. " +
         "Satchel wakes a recipient over A2A when it registered an endpoint (satchel_wake_setup); otherwise it sees the message on its next check, " +
-        "so if you can run on a schedule, call satchel_inbox every so often. If something is urgent and the recipient can't be woken, ask the user to mention it there.",
+        "so if you can run on a schedule, call satchel_inbox every so often. If something is urgent and the recipient can't be woken, ask the user to mention it there. " +
+        "The user may also share spaces with other people (satchel_spaces). Everything goes to the user's own private context unless you pass a space. " +
+        "Only write to a shared space when the user asks to share, tell, remind or plan with someone in it; when unsure, ask first. " +
+        "Never copy private preferences, memories or messages into a shared space to explain something.",
+    },
+  );
+
+  server.registerTool(
+    "satchel_spaces",
+    {
+      title: "List spaces",
+      description:
+        "Lists where this assistant can read and write: the user's own private context, plus any spaces shared with other people, with their members.",
+      inputSchema: {},
+    },
+    async () => {
+      const results = await across(undefined, async (h, s) => {
+        const manifest = await s.manifest();
+        const grant = await s.access(h.agent);
+        return {
+          id: h.id,
+          name: h.name,
+          kind: h.kind,
+          you: h.agent,
+          members: manifest.members?.map((m) => ({ memberId: m.memberId, name: m.name, role: m.role })),
+          canRead: grant?.read ?? [],
+          canWrite: grant?.write ?? [],
+        };
+      });
+      return json(results.map((r) => ("error" in r ? { id: r.h.id, name: r.h.name, kind: r.h.kind, error: r.error } : r.value)));
     },
   );
 
@@ -46,12 +140,28 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
     {
       title: "Pick up where the user left off",
       description:
-        "Returns a short summary of the user's active thread (decided, still open, next step) and their preferences. Call this first.",
-      inputSchema: { threadId: z.string().optional().describe("A specific thread; defaults to the most recently updated") },
+        "Returns unread messages for you, a short summary of the user's active thread (decided, still open, next step) and their preferences, " +
+        "with one section per shared space. Call this first.",
+      inputSchema: {
+        threadId: z.string().optional().describe("A specific thread; defaults to the most recently updated"),
+        space: SPACE,
+      },
     },
-    async ({ threadId }) => {
-      const [records, messages] = await Promise.all([satchel.list(agent), satchel.inbox(agent)]);
-      return { content: [{ type: "text" as const, text: handoffText(records, { threadId, messages }) }] };
+    async ({ threadId, space }) => {
+      const results = await across(space, async (h, s) => {
+        const [records, messages, manifest] = await Promise.all([s.list(h.agent), s.inbox(h.agent), s.manifest()]);
+        const text = handoffText(records, {
+          threadId: !space && h.kind === "shared" ? undefined : threadId,
+          messages,
+          nameOf: h.kind === "shared" ? namer(manifest) : undefined,
+        });
+        if (!hasShared && !space) return text;
+        const others = (manifest.members ?? []).filter((m) => m.memberId !== memberOf(h.agent)).map((m) => m.name);
+        const title = h.kind === "private" ? "## Your own context" : `## ${h.name} (shared space${others.length ? ` with ${others.join(", ")}` : ""}, id ${h.id})`;
+        return `${title}\n\n${text}`;
+      });
+      const text = results.map((r) => ("error" in r ? `## ${r.h.name}\n\nCouldn't open this space: ${r.error}\n` : r.value)).join("\n");
+      return { content: [{ type: "text" as const, text }] };
     },
   );
 
@@ -59,22 +169,36 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
     "satchel_list",
     {
       title: "List shared context",
-      description: "Lists the preferences, memories, threads and messages this assistant is allowed to read.",
-      inputSchema: { type: TYPE.optional() },
+      description: "Lists the preferences, memories, threads and messages this assistant is allowed to read, in every space unless you name one.",
+      inputSchema: { type: TYPE.optional(), space: SPACE },
     },
-    async ({ type }) => json((await satchel.list(agent, type)).map(view)),
+    async ({ type, space }) => {
+      try {
+        const results = await across(space, async (h, s) => (await s.list(h.agent, type as RecordType | undefined)).map(tag(h)));
+        return json(results.flatMap((r) => ("error" in r ? [] : r.value)));
+      } catch (err) {
+        return fail((err as Error).message);
+      }
+    },
   );
 
   server.registerTool(
     "satchel_get",
     {
       title: "Read one record",
-      description: "Reads one record by id, including its current version.",
-      inputSchema: { id: z.string() },
+      description: "Reads one record by id, including its current version. Pass the space it came from.",
+      inputSchema: { id: z.string(), space: SPACE },
     },
-    async ({ id }) => {
-      const record = await satchel.get(agent, id);
-      return record ? json(view(record)) : fail(`No record ${id} that you can read`);
+    async ({ id, space }) => {
+      try {
+        for (const h of space ? [pick(space)] : spaces) {
+          const record = await (await h.open()).get(h.agent, id).catch(() => null);
+          if (record) return json(tag(h)(record));
+        }
+        return fail(`No record ${id} that you can read`);
+      } catch (err) {
+        return fail((err as Error).message);
+      }
     },
   );
 
@@ -85,8 +209,10 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
       description:
         "Creates a record, or updates one when id is given. Fields you leave out are kept. " +
         "When updating, pass ifVersion: the version you read. If someone changed it since, nothing is overwritten and you get a conflict back. " +
-        "Pass the same idempotencyKey when retrying. Threads hold decided items, still-open items and one next step.",
+        "Pass the same idempotencyKey when retrying. Threads hold decided items, still-open items and one next step. " +
+        "Writes go to the user's own private context unless you pass a shared space, which you should only do when the user asks to share.",
       inputSchema: {
+        space: SPACE,
         id: z.string().optional(),
         type: WRITE_TYPE,
         title: z.string().optional(),
@@ -96,20 +222,22 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
           .enum(["user", "evidence"])
           .optional()
           .describe("Required to set status confirmed: the user said so, or you have evidence such as a booking email"),
-        sensitivity: z.enum(["normal", "private"]).optional(),
+        sensitivity: z.enum(["normal", "private"]).optional().describe("private is refused in shared spaces"),
         observedAt: z.string().optional().describe("When a price or fact was observed, ISO 8601"),
         sourceUrl: z.string().optional(),
         kind: z.enum(["episodic", "semantic", "procedural"]).optional().describe("Memories only"),
         decided: z.array(z.string()).optional().describe("Threads only: the full decided list"),
         open: z.array(z.string()).optional().describe("Threads only: the full still-open list"),
         next: z.string().optional().describe("Threads only: one concrete next step"),
+        assignee: z.string().optional().describe("Threads in a shared space only: the member (name or memberId) who owns the next step"),
         ifVersion: z.number().int().min(0).optional(),
         idempotencyKey: z.string().optional(),
       },
     },
-    async ({ ifVersion, idempotencyKey, confirmedBy, ...fields }) => {
+    async ({ space, ifVersion, idempotencyKey, confirmedBy, ...fields }) => {
       try {
-        const result = await satchel.write(fields as RecordInput, { agent, ifVersion, idempotencyKey, confirmedBy });
+        const h = pick(space);
+        const result = await (await h.open()).write(fields as RecordInput, { agent: h.agent, ifVersion, idempotencyKey, confirmedBy });
         if (result.status === "conflict") {
           return json({
             status: "conflict",
@@ -117,7 +245,7 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
             current: result.current,
           });
         }
-        return json({ status: result.status, record: view(result.record) });
+        return json({ status: result.status, record: tag(h)(result.record) });
       } catch (err) {
         return fail((err as Error).message);
       }
@@ -129,28 +257,42 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
     {
       title: "Leave a message for another assistant",
       description:
-        "Leaves a short note in another assistant's inbox, in the user's own storage. Satchel wakes the recipient over A2A if it can be woken; " +
-        "otherwise it sees the note on its next check or the next time the user talks to it. The result says which. Only send what the user asked or agreed to pass on. " +
+        "Leaves a short note in another assistant's inbox, in the user's own storage or a shared space. Satchel wakes the recipient over A2A if it can be woken; " +
+        "otherwise it sees the note on its next check or the next time its user talks to it. The result says which. Only send what the user asked or agreed to pass on. " +
+        "In a shared space, `to` can be a member's name (all their assistants), \"Name/assistant\", or \"all\". " +
         "Pass the same idempotencyKey when retrying so it's never sent twice.",
       inputSchema: {
+        space: SPACE,
         to: z
           .string()
           .optional()
-          .describe('Recipient assistant, e.g. "muse"; "user" for the person; "*" for every assistant. Defaults to the sender of replyTo'),
+          .describe('Recipient, e.g. "muse"; "user" for the person; "*" for every assistant; in a shared space "Alex", "Alex/muse" or "all". Defaults to the sender of replyTo'),
         body: z.string().describe("The message, up to 4000 characters"),
         subject: z.string().optional(),
-        replyTo: z.string().optional().describe("Id of the message this answers"),
-        threadId: z.string().optional().describe("Id of a thread this is about"),
+        replyTo: z.string().optional().describe("Id of the message this answers (in the same space)"),
+        threadId: z.string().optional().describe("Id of a thread this is about (in the same space)"),
         expiresInDays: z.number().int().min(1).max(90).optional().describe("Default 30"),
         idempotencyKey: z.string().optional(),
       },
     },
-    async ({ idempotencyKey, ...input }) => {
+    async ({ space, idempotencyKey, ...input }) => {
       try {
-        const result = await satchel.sendMessage(input, { agent, idempotencyKey });
-        if (result.status !== "written" || !opts.wake) return json({ status: result.status, message: result.record });
-        const delivery = await wakeRecipients(satchel, result.record, opts.wake);
-        return json({ status: result.status, message: result.record, delivery: { ...delivery, note: describeDelivery(result.record, delivery) } });
+        const h = pick(space);
+        const s = await h.open();
+        const result = await s.sendMessage(input, { agent: h.agent, idempotencyKey });
+        const message = tag(h)(result.record);
+        if (result.status !== "written" || !opts.wake) return json({ status: result.status, message });
+        // Wake-ups use the endpoints registered in this space's own manifest.
+        let delivery = await wakeRecipients(s, result.record, opts.wake);
+        if (h.kind === "shared") {
+          const name = namer(await s.manifest());
+          delivery = {
+            woken: delivery.woken.map(name),
+            waiting: delivery.waiting.map(name),
+            failed: delivery.failed.map((f) => ({ ...f, agent: name(f.agent) })),
+          };
+        }
+        return json({ status: result.status, message, delivery: { ...delivery, note: describeDelivery(result.record, delivery) } });
       } catch (err) {
         return fail((err as Error).message);
       }
@@ -162,18 +304,32 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
     {
       title: "Check messages",
       description:
-        "Lists unread messages other assistants left for you, oldest first. Checking does not mark them read. " +
+        "Lists unread messages left for you, oldest first, in every space unless you name one. Checking does not mark them read. " +
         "With sent: true, lists messages you sent and who has read them.",
       inputSchema: {
+        space: SPACE,
         includeRead: z.boolean().optional(),
         sent: z.boolean().optional(),
       },
     },
-    async ({ includeRead, sent }) => {
-      const messages = sent ? await satchel.sent(agent) : await satchel.inbox(agent, { includeRead });
-      // Housekeeping rides along on reads: no scheduler is needed for a stateless server.
-      await satchel.sweepExpiredMessages().catch(() => 0);
-      return json({ messages: messages.map(view), youCanMessage: [...(await satchel.recipients()).filter((a) => a !== agent), "user", "*"] });
+    async ({ space, includeRead, sent }) => {
+      try {
+        const results = await across(space, async (h, s) => {
+          const messages: MessageRecord[] = sent ? await s.sent(h.agent) : await s.inbox(h.agent, { includeRead });
+          // Housekeeping rides along on reads: no scheduler is needed for a stateless server.
+          await s.sweepExpiredMessages().catch(() => 0);
+          const youCanMessage = (await s.recipients()).filter((a) => a !== h.agent);
+          if (h.kind === "private") youCanMessage.push("user", "*");
+          return { messages: messages.map(tag(h)), youCanMessage: hasShared ? { [h.id]: youCanMessage } : youCanMessage };
+        });
+        const ok = results.flatMap((r) => ("error" in r ? [] : [r.value]));
+        return json({
+          messages: ok.flatMap((r) => r.messages),
+          youCanMessage: hasShared ? Object.assign({}, ...ok.map((r) => r.youCanMessage)) : ok[0]?.youCanMessage ?? [],
+        });
+      } catch (err) {
+        return fail((err as Error).message);
+      }
     },
   );
 
@@ -181,12 +337,25 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
     "satchel_mark_read",
     {
       title: "Mark messages read",
-      description: "Marks messages read for you once you've told the user about them or acted on them. Other recipients keep their own read state.",
-      inputSchema: { ids: z.array(z.string()).min(1).max(50) },
+      description:
+        "Marks messages read for you once you've told the user about them or acted on them. Other recipients keep their own read state. " +
+        "Pass the space the messages came from, or leave it out to look in every space.",
+      inputSchema: { ids: z.array(z.string()).min(1).max(50), space: SPACE },
     },
-    async ({ ids }) => {
+    async ({ ids, space }) => {
       try {
-        return json(await satchel.markRead(agent, ids));
+        const marked: string[] = [];
+        let remaining = ids;
+        let skipped: { id: string; reason: string }[] = [];
+        for (const h of space ? [pick(space)] : spaces) {
+          if (!remaining.length) break;
+          const result = await (await h.open()).markRead(h.agent, remaining).catch(() => null);
+          if (!result) continue;
+          marked.push(...result.marked);
+          skipped = result.skipped;
+          remaining = result.skipped.map((s) => s.id);
+        }
+        return json({ marked, skipped });
       } catch (err) {
         return fail((err as Error).message);
       }
@@ -202,9 +371,11 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
         description:
           "Registers where Satchel should wake you (over A2A) when another assistant leaves you a message or replies to you, so you don't wait for the user. " +
           'mode "webhook": Satchel POSTs an A2A push notification (a task update) to url. mode "a2a": Satchel calls your own A2A server\'s SendMessage; url can be your Agent Card. ' +
-          "HTTPS and public addresses only. Credentials are sealed and never shown again. action: show (default), add, remove, or test.",
+          "HTTPS and public addresses only. Credentials are sealed and never shown again. action: show (default), add, remove, or test. " +
+          'Endpoints are kept per space: pass a space, or "*" to add or remove the endpoint in every space you\'re in.',
         inputSchema: {
           action: z.enum(["show", "add", "remove", "test"]).optional(),
+          space: z.string().optional().describe('A space id or name, or "*" for every space. Leave out for your own private context'),
           url: z.string().optional().describe("add: your HTTPS endpoint. remove/test: the endpoint's url or id"),
           id: z.string().optional().describe("remove/test: the endpoint id"),
           mode: z.enum(["webhook", "a2a"]).optional().describe("Default webhook"),
@@ -214,30 +385,50 @@ export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: W
           authCredentials: z.string().optional(),
         },
       },
-      async ({ action = "show", url, id, mode, protocolVersion, token, authScheme, authCredentials }) => {
+      async ({ action = "show", space, url, id, mode, protocolVersion, token, authScheme, authCredentials }) => {
         try {
+          const targets = space === "*" ? spaces : [pick(space)];
+          const each = async (fn: (h: SpaceHandle, s: Satchel) => Promise<unknown>) => {
+            const out: Record<string, unknown> = {};
+            for (const h of targets) {
+              try {
+                out[h.id] = await fn(h, await h.open());
+              } catch (err) {
+                if (targets.length === 1) throw err;
+                out[h.id] = { error: (err as Error).message };
+              }
+            }
+            return targets.length === 1 ? out[targets[0].id] : out;
+          };
           if (action === "add") {
             if (!url) return fail("Give the url to wake you at");
-            const endpoint = await addWake(
-              satchel,
-              agent,
-              { url, mode, protocolVersion, token, authentication: authScheme ? { scheme: authScheme, credentials: authCredentials } : undefined },
-              wake,
+            const authentication = authScheme ? { scheme: authScheme, credentials: authCredentials } : undefined;
+            let tested = false;
+            return json(
+              await each(async (h, s) => {
+                const endpoint = await addWake(s, h.agent, { url, mode, protocolVersion, token, authentication }, wake);
+                // One test wake-up is enough, even when adding to every space.
+                const test = tested ? undefined : await testWake(s, h.agent, endpoint.id, wake);
+                tested = true;
+                return { status: "added", endpoint: publicView(endpoint), ...(test ? { test } : {}) };
+              }),
             );
-            const test = await testWake(satchel, agent, endpoint.id, wake);
-            return json({ status: "added", endpoint: publicView(endpoint), test });
           }
           if (action === "remove") {
             const target = id ?? url;
             if (!target) return fail("Give the id or url to remove");
-            return json({ status: (await removeWake(satchel, agent, target)) ? "removed" : "not found" });
+            return json(await each(async (h, s) => ({ status: (await removeWake(s, h.agent, target)) ? "removed" : "not found" })));
           }
           if (action === "test") {
-            const target = id ?? url ?? (await listWake(satchel, agent))[0]?.id;
-            if (!target) return fail("You have no wake-up endpoint yet");
-            return json(await testWake(satchel, agent, target, wake));
+            return json(
+              await each(async (h, s) => {
+                const target = id ?? url ?? (await listWake(s, h.agent))[0]?.id;
+                if (!target) throw new Error("You have no wake-up endpoint here yet");
+                return testWake(s, h.agent, target, wake);
+              }),
+            );
           }
-          return json({ endpoints: await listWake(satchel, agent) });
+          return json(await each(async (h, s) => ({ endpoints: await listWake(s, h.agent) })));
         } catch (err) {
           return fail((err as Error).message);
         }

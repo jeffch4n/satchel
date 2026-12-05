@@ -1,7 +1,7 @@
 import { BlockList, isIP } from "node:net";
 import { lookup } from "node:dns/promises";
 import { monotonicFactory } from "ulid";
-import { ALL_AGENTS, USER, ValidationError, type Satchel } from "../core/satchel.js";
+import { addressedTo, ALL_AGENTS, memberOf, USER, ValidationError, type Satchel } from "../core/satchel.js";
 import type { MessageRecord, WakeEndpoint } from "../core/types.js";
 import { openJson, sealJson } from "../server/credentials.js";
 import { A2A_VERSIONS, stateName, toA2AMessage, toA2ATask, type A2AVersion } from "./model.js";
@@ -100,7 +100,13 @@ export async function checkWakeUrl(raw: string, resolve = defaultResolve): Promi
 
 async function grantOf(satchel: Satchel, agent: string) {
   const manifest = await satchel.storage.getManifest();
-  const grant = manifest?.grants.find((g) => g.agent === agent);
+  let grant = manifest?.grants.find((g) => g.agent === agent);
+  if (!grant && manifest?.space?.kind === "shared") {
+    // In a shared space a member's agents have their role's access without an
+    // explicit grant; give this one an entry so its endpoints have a home.
+    const access = await satchel.access(agent);
+    if (access) manifest.grants.push((grant = { agent, read: [...access.read], write: [...access.write] }));
+  }
   if (!manifest || !grant) throw new ValidationError(`"${agent}" isn't connected to this Satchel`);
   if (!grant.read.includes("message")) throw new ValidationError(`"${agent}" can't read messages, so there's nothing to wake it for`);
   return { manifest, grant };
@@ -189,6 +195,22 @@ async function timedFetch(deps: WakeDeps, url: string, init: RequestInit): Promi
 /** The agents a message should wake: its recipient, or every agent for "*", never the sender. */
 async function recipientsOf(satchel: Satchel, m: MessageRecord): Promise<string[]> {
   if (m.to === USER) return [];
+  const manifest = await satchel.storage.getManifest();
+  if (manifest?.space?.kind === "shared") {
+    // A shared space: the agents with entries in this space's manifest that the
+    // message is addressed to, plus any addressed member who has none (they
+    // can't be woken, so they're reported as waiting under their member id).
+    const members = manifest.members ?? [];
+    const agents = manifest.grants
+      .map((g) => g.agent)
+      .filter((a) => a !== m.source.agent && members.some((x) => x.memberId === memberOf(a)) && addressedTo(m, a));
+    if (memberOf(m.to) && !agents.includes(m.to) && members.some((x) => x.memberId === memberOf(m.to))) agents.push(m.to);
+    for (const x of members) {
+      const addressed = m.to === x.memberId || ((m.to === "all" || m.to === ALL_AGENTS) && x.memberId !== memberOf(m.source.agent));
+      if (addressed && !agents.some((a) => memberOf(a) === x.memberId)) agents.push(x.memberId);
+    }
+    return agents;
+  }
   const all = await satchel.recipients();
   return (m.to === ALL_AGENTS ? all : all.filter((a) => a === m.to)).filter((a) => a !== m.source.agent);
 }

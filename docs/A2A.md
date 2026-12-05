@@ -71,6 +71,8 @@ Satchel's push configs belong to the **agent**, not to one task. Use `taskId: "*
 
 `satchel_wake_setup` also sends a test wake-up when an endpoint is added, and has `show`, `remove` and `test` actions.
 
+**Shared spaces.** Each space keeps its own endpoints, in that space's manifest, under the agent's name there (`memberId/agent`). A message in a shared space wakes only endpoints registered in that space, so one person's endpoints never land in another person's storage by accident. Pass `space` to `satchel_wake_setup`, or `"*"` to add or remove an endpoint in every space at once. The sender's delivery note names recipients by member ("Alex's muse").
+
 ### Delivery and safety
 
 - **At least once, before the request returns.** Satchel tries each endpoint with a 10-second timeout and one retry on network errors, 5xx or 429, then answers. A serverless function can be frozen after it responds, so nothing runs in the background. Receivers should be idempotent: the task and message ids are stable.
@@ -82,5 +84,5 @@ Satchel's push configs belong to the **agent**, not to one task. Use `taskId: "*
 ## What isn't built yet
 
 - Waking the person: messages to `"user"` wait for the Satchel app. Phone notifications come with the app.
-- Wake-ups for messages in shared spaces will use the recipient's endpoint in the space's own manifest once shared spaces land.
+- The A2A endpoint (`/api/a2a`) reads and writes the user's private Satchel only. Shared spaces are reached through MCP.
 - Agent Card signing, the HTTP+JSON and gRPC bindings, and streaming.

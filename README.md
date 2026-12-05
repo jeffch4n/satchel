@@ -70,7 +70,7 @@ Agents that support remote MCP (Grok, Grok Bot, Muse) connect to one stateless s
 2. The function decrypts it with `SATCHEL_SECRET` (AES-256-GCM). Inside are the agent's name and the user's own storage location and token.
 3. It connects to the user's Sheet or Postgres, applies the user's grants, answers, and disconnects.
 
-Tools: `satchel_handoff` (unread messages, decided, still open, next step, plus preferences), `satchel_list`, `satchel_get`, `satchel_write`, and the agent inbox: `satchel_send_message`, `satchel_inbox`, `satchel_mark_read`, `satchel_wake_setup`. A message is saved in the user's own storage. If the recipient registered an A2A endpoint, Satchel wakes it right away; otherwise the recipient sees it on its next check. Agents can't delete, can't read private records, and can't confirm anything without the user's word or evidence.
+Tools: `satchel_handoff` (unread messages, decided, still open, next step, plus preferences), `satchel_list`, `satchel_get`, `satchel_write`, and the agent inbox: `satchel_send_message`, `satchel_inbox`, `satchel_mark_read`, `satchel_wake_setup`. A message is saved in the user's own storage. If the recipient registered an A2A endpoint, Satchel wakes it right away; otherwise the recipient sees it on its next check. With shared spaces (`satchel_spaces`, and a `space` argument on every tool), different people's assistants can message each other and share threads; see [docs/SHARED-SPACES.md](docs/SHARED-SPACES.md). Agents can't delete, can't read private records, and can't confirm anything without the user's word or evidence.
 
 ## A2A
 

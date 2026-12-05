@@ -10,8 +10,15 @@ const STALE_DAYS = 14;
  */
 export function handoffText(
   records: ContextRecord[],
-  options: { threadId?: string; now?: Date; messages?: MessageRecord[] } = {},
+  options: {
+    threadId?: string;
+    now?: Date;
+    messages?: MessageRecord[];
+    /** Display names in a shared space: "mem_B/muse" → "Alex's muse". */
+    nameOf?: (writerOrMember: string) => string;
+  } = {},
 ): string {
+  const nameOf = options.nameOf ?? ((s: string) => s);
   const now = options.now ?? new Date();
   const visible = records.filter((r) => r.sensitivity !== "private");
   const threads = visible.filter((r): r is ThreadRecord => r.type === "thread");
@@ -26,7 +33,7 @@ export function handoffText(
     lines.push(`Messages for you (${messages.length}):`);
     for (const m of messages) {
       const about = m.threadId ? `, about thread ${m.threadId}` : "";
-      lines.push(`- From ${m.source.agent}, ${m.createdAt.slice(0, 10)}${about} [id ${m.id}]: ${m.body}`);
+      lines.push(`- From ${nameOf(m.source.agent)}, ${m.createdAt.slice(0, 10)}${about} [id ${m.id}]: ${m.body}`);
     }
     lines.push("Tell me about these, then mark them read.", "");
   }
@@ -36,7 +43,8 @@ export function handoffText(
     lines.push(...bullets(thread.decided, "nothing yet"));
     lines.push("", "Still open:");
     lines.push(...bullets(thread.open, "nothing"));
-    lines.push("", `Next step: ${thread.next || "ask me what to do next"}`);
+    const owner = thread.assignee ? ` (${nameOf(thread.assignee)})` : "";
+    lines.push("", `Next step${owner}: ${thread.next || "ask me what to do next"}`);
     if (thread.status === "confirmed") lines.push("Status: confirmed by me.");
     else lines.push("Nothing here is booked or confirmed unless it says so.");
     if (thread.body) lines.push("", "Notes:", thread.body);

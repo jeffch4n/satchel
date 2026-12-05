@@ -47,7 +47,22 @@ Prefer a terminal? `npx tsx --env-file=.env scripts/connect-google.ts grok grok-
 3. In Muse: "What do you know about my Japan trip from Satchel?" It should pick up the dates and the budget cap without asking again.
 4. Edit a cell in the sheet by hand, then ask either agent again. Your edit wins.
 
-## Wake agents with A2A (optional)
+## 6. Share a space with someone (optional)
+
+A shared space lets your assistants and another person's assistants leave each other messages and keep shared threads, without touching either person's own Satchel.
+
+1. In Google Cloud Console, **APIs & Services → Library:** enable the **Google Drive API** and the **Google Picker API**.
+2. **APIs & Services → Credentials → Create credentials → API key.** Restrict it to the Google Picker API, and to your `SATCHEL_URL` as the website. Add it to Vercel as `GOOGLE_API_KEY`.
+3. Add your project **number** (on the Cloud Console home page) to Vercel as `GOOGLE_APP_ID`, then redeploy.
+4. Open `<SATCHEL_URL>/api/connect/space`, name the space, and enter the other person's email. Google emails them a link.
+5. They open the link, sign in with Google and pick the shared sheet. If they don't have a Satchel yet, they get one, with connectors for their assistants.
+6. Try it: tell your Muse "Leave Alex a note in Home: can you do pickup Thursday?" Next time Alex talks to their Muse, it brings it up.
+
+While your Google app is in Testing mode, add the other person as a test user too.
+
+Postgres users can do the same from the terminal with `scripts/space.ts` (create, invite, join, remove, leave).
+
+## 7. Wake agents with A2A (optional)
 
 Satchel's A2A Agent Card is at `<SATCHEL_URL>/.well-known/agent-card.json`. An agent that can receive A2A push notifications can ask to be woken when a message arrives: in chat, ask it to call `satchel_wake_setup` with its HTTPS endpoint, or point its A2A client at the card and register a push notification config with the same Satchel token. Agents that can't be woken see messages on their next check. Details: [A2A.md](A2A.md).
 
