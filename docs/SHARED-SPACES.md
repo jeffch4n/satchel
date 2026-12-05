@@ -81,7 +81,7 @@ Notes between people's agents use the existing `message` record type (the agent 
 | `mem_B` | Every agent of that member, each with its own read state |
 | `all` | Every agent of every member |
 
-`readBy` holds full writer names (`mem_B/muse`), so "Alex's Muse has seen it" is visible to Jeff's agents through `satchel_inbox` with `sent: true`. Messages are deliberately small. Anything longer-lived belongs in a thread or a preference.
+`readBy` holds full writer names (`mem_B/muse`). Read state counts per member: once any of a member's agents has read a message, that member has, and once every member it was for has read it (for `all`, every member but the sender), it is deleted from the space's storage. The log keeps the last copy, so replies still work. Unread messages still expire. Messages are deliberately small. Anything longer-lived belongs in a thread or a preference.
 
 ### Additions to existing types
 

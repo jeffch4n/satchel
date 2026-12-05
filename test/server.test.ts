@@ -10,6 +10,7 @@ import {
   Satchel,
   sealCredential,
   SheetsAdapter,
+  StorageBusyError,
   USER,
   type HandlerDeps,
   type ThreadRecord,
@@ -37,7 +38,7 @@ async function setup() {
     openStorage: async (target) => {
       if (target.kind !== "google-sheets" || target.spreadsheetId !== "sheet-1") throw new Error("wrong storage");
       opened++;
-      return { adapter: new SheetsAdapter(sheet) };
+      return { adapter: new SheetsAdapter(sheet, { cache: true }) };
     },
   };
   const credential = (agent: string) =>
@@ -57,7 +58,7 @@ async function setup() {
     return client;
   };
   const text = (res: unknown) => ((res as { content: { text: string }[] }).content[0].text);
-  return { owner, trip: trip.record as ThreadRecord, connect, text, opened: () => opened };
+  return { owner, sheet, deps, credential, trip: trip.record as ThreadRecord, connect, text, opened: () => opened };
 }
 
 describe("MCP server", () => {
@@ -102,7 +103,8 @@ describe("MCP server", () => {
     expect(text(await muse.callTool({ name: "satchel_handoff", arguments: {} }))).not.toContain("Messages for you");
 
     const outbox = JSON.parse(text(await grok.callTool({ name: "satchel_inbox", arguments: { sent: true } })));
-    expect(outbox.messages[0].readBy).toEqual(["muse"]);
+    // Read by everyone it was for, so it was deleted from the sheet.
+    expect(outbox.messages).toEqual([]);
   });
 
   it("hands off the active thread and never leaks private records", async () => {
@@ -156,6 +158,39 @@ describe("MCP server", () => {
     const { connect, text } = await setup();
     const client = await connect("grok", true);
     expect(text(await client.callTool({ name: "satchel_handoff", arguments: {} }))).toContain("Japan trip");
+  });
+
+  it("reads the sheet once per tool call, and not at all to connect or list tools", async () => {
+    const { connect, sheet, text } = await setup();
+    sheet.calls.read = sheet.calls.write = 0;
+    const client = await connect("grok");
+    await client.listTools();
+    expect(sheet.calls.read).toBe(0);
+    expect(text(await client.callTool({ name: "satchel_handoff", arguments: {} }))).toContain("Japan trip");
+    expect(sheet.calls.read).toBe(1);
+    expect(sheet.calls.write).toBe(0);
+  });
+
+  it("answers 429 with Retry-After when Google is rate limiting, instead of a 500", async () => {
+    const { deps, credential } = await setup();
+    const busyDeps: HandlerDeps = {
+      ...deps,
+      openStorage: async () => {
+        const client = new FakeSheetsClient();
+        client.read = async () => { throw new StorageBusyError(60); };
+        return { adapter: new SheetsAdapter(client, { cache: true }) };
+      },
+    };
+    const res = await handleMcpRequest(
+      new Request("https://satchel.test/api/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${credential("grok")}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "satchel_handoff", arguments: {} } }),
+      }),
+      busyDeps,
+    );
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("60");
   });
 
   it("rejects missing, forged and tampered credentials", async () => {
