@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+  FakeGitHubClient,
   FakeSheetsClient,
+  GitHubAdapter,
   MemoryAdapter,
   handleConnect,
   openCredential,
@@ -443,5 +445,66 @@ describe("shared spaces in the browser", () => {
     expect(dismissed.status).toBe(303);
     expect(await satchel.storage.get(jazz)).toBeNull();
     expect((await satchel.storage.get(id))?.status).toBe("confirmed");
+  });
+
+  it("connects directly to Postgres and GitHub repos without Google sign-in", async () => {
+    const pgMem = new MemoryAdapter();
+    const ghClient = new FakeGitHubClient();
+    const { d } = deps();
+    d.google = async () => {
+      throw new Error("Google OAuth must not be called");
+    };
+    d.googleFromRefresh = async () => {
+      throw new Error("Google refresh must not be called");
+    };
+    d.postgres = () => ({ adapter: pgMem, query: async () => undefined, close: async () => undefined });
+    d.github = () => new GitHubAdapter(ghClient);
+
+    const pgRes = await handleConnect(
+      new Request(`${base}/api/connect`, {
+        method: "POST",
+        headers: { origin: base },
+        body: new URLSearchParams({
+          backend: "postgres",
+          url: "postgres://user:pass@db.example.com:5432/satchel?sslmode=require",
+          schema: "satchel",
+          agent: "claude",
+        }),
+      }),
+      d,
+    );
+    const pgLand = await landOnManage(d, pgRes);
+    expect(pgLand.page).toContain("db.example.com");
+    const pgCred = openCredential(keysIn(pgLand.page)[0], key);
+    expect(pgCred.storage).toEqual({
+      kind: "postgres",
+      url: "postgres://user:pass@db.example.com:5432/satchel?sslmode=require",
+      schema: "satchel",
+    });
+
+    const ghRes = await handleConnect(
+      new Request(`${base}/api/connect`, {
+        method: "POST",
+        headers: { origin: base },
+        body: new URLSearchParams({
+          backend: "github",
+          repo: "jeffch4n/my-satchel",
+          token: "github_pat_secret123",
+          branch: "main",
+          agent: "muse",
+        }),
+      }),
+      d,
+    );
+    const ghLand = await landOnManage(d, ghRes);
+    expect(ghLand.page).toContain("jeffch4n/my-satchel");
+    const ghCred = openCredential(keysIn(ghLand.page)[0], key);
+    expect(ghCred.storage).toEqual({
+      kind: "github",
+      owner: "jeffch4n",
+      repo: "my-satchel",
+      token: "github_pat_secret123",
+      branch: "main",
+    });
   });
 });

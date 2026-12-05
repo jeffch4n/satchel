@@ -74,6 +74,8 @@ export interface ConnectDeps {
   picker?: { apiKey: string; appId: string };
   /** Open a Postgres database, for moving to Postgres and for Satchels that moved there. Defaults to node-postgres. */
   postgres?: (url: string, schema: string) => PostgresHandle;
+  /** Open a GitHub repo adapter. Overridable for tests; defaults to GitHubFetchClient. */
+  github?: (target: Extract<StorageTarget, { kind: "github" }>) => StorageAdapter;
   /** Wait after locking a sheet before copying it. Tests set 0. */
   moveSettleMs?: number;
   /** Per request: connections to close when the response is ready. Set by handleConnect. */
@@ -181,11 +183,31 @@ interface JoinTicket {
   exp: number;
 }
 
-/** The manage page's signed-in session, sealed into a cookie. */
-interface Session {
-  refreshToken: string;
-  spreadsheetId: string;
-  exp: number;
+/** The manage page's signed-in session, sealed into a cookie (storage-agnostic). */
+type Session =
+  | { kind?: "google-sheets"; refreshToken: string; spreadsheetId: string; exp: number }
+  | { kind: "postgres"; url: string; schema?: string; exp: number }
+  | { kind: "github"; owner: string; repo: string; token: string; branch?: string; prefix?: string; exp: number };
+
+function sessionTarget(s: Session): StorageTarget {
+  if (s.kind === "postgres") return { kind: "postgres", url: s.url, ...(s.schema ? { schema: s.schema } : {}) };
+  if (s.kind === "github") {
+    return {
+      kind: "github",
+      owner: s.owner,
+      repo: s.repo,
+      token: s.token,
+      ...(s.branch ? { branch: s.branch } : {}),
+      ...(s.prefix ? { prefix: s.prefix } : {}),
+    };
+  }
+  return { kind: "google-sheets", spreadsheetId: s.spreadsheetId, refreshToken: s.refreshToken };
+}
+
+function sessionCookieForTarget(deps: ConnectDeps, target: StorageTarget): string {
+  const payload: Session = { ...target, exp: Date.now() + SESSION_TTL_S * 1000 };
+  const value = sealJson(payload, deps.key, SESSION_PREFIX);
+  return `${SESSION_COOKIE}=${value}; Path=/api/connect; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_TTL_S}`;
 }
 
 const NO_STORE = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
@@ -235,7 +257,7 @@ function agentsFrom(params: URLSearchParams | FormData): string[] {
 }
 
 /** Open a Postgres handle that closes when this request is done. */
-type StorageDeps = Pick<ConnectDeps, "key" | "googleFromRefresh" | "postgres" | "scope">;
+type StorageDeps = Pick<ConnectDeps, "key" | "googleFromRefresh" | "postgres" | "github" | "scope">;
 
 function openPostgres(deps: StorageDeps, url: string, schema: string): PostgresHandle {
   const handle = (deps.postgres ?? nodePostgres)(url, schema);
@@ -246,7 +268,7 @@ function openPostgres(deps: StorageDeps, url: string, schema: string): PostgresH
 /** Open any storage target a Satchel can live in. */
 async function openAny(deps: StorageDeps, target: StorageTarget): Promise<{ adapter: StorageAdapter }> {
   if (target.kind === "postgres") return { adapter: openPostgres(deps, target.url, target.schema ?? "satchel").adapter };
-  if (target.kind === "github") return { adapter: new GitHubAdapter(new GitHubFetchClient(target)) };
+  if (target.kind === "github") return { adapter: deps.github ? deps.github(target) : new GitHubAdapter(new GitHubFetchClient(target)) };
   return { adapter: (await deps.googleFromRefresh(target.refreshToken)).openSheet(target.spreadsheetId) };
 }
 
@@ -292,9 +314,12 @@ export async function handleConnect(req: Request, deps: ConnectDeps): Promise<Re
     if (path.endsWith("/space")) return spaceForm({ signedIn: Boolean(readSession(req, scoped)) });
     if (path.endsWith("/join") && req.method === "POST") return await finishJoin(req, scoped);
     if (path.endsWith("/join") && !url.searchParams.get("name")) return joinForm(url);
+    if (path.endsWith("/connect") && req.method === "POST") return await directConnect(req, scoped);
     if (path.endsWith("/connect") && url.searchParams.get("action") === "create-space") {
       const existingSession = readSession(req, scoped);
-      if (existingSession) return await createSpaceWithSession(existingSession, url, scoped);
+      if (existingSession && (!existingSession.kind || existingSession.kind === "google-sheets")) {
+        return await createSpaceWithSession(existingSession, url, scoped);
+      }
     }
     if (path.endsWith("/connect") && !url.searchParams.has("action") && !agentsFrom(url.searchParams).length) {
       if (readSession(req, scoped)) return redirect("/api/connect/manage");
@@ -405,7 +430,11 @@ async function finishCreateSpace(
   );
 }
 
-async function createSpaceWithSession(session: Session, url: URL, deps: ConnectDeps): Promise<Response> {
+async function createSpaceWithSession(
+  session: Extract<Session, { kind?: "google-sheets" }>,
+  url: URL,
+  deps: ConnectDeps,
+): Promise<Response> {
   const spaceName = clean(url.searchParams.get("space"));
   const yourName = clean(url.searchParams.get("name"));
   const inviteRaw = url.searchParams.get("invite") ?? "";
@@ -568,6 +597,88 @@ const newGrant = (agent: string, label?: string): AgentGrant => ({
   ...(label ? { label } : {}),
 });
 
+/** Connect directly to Postgres or a GitHub repo — no Google account required. */
+async function directConnect(req: Request, deps: ConnectDeps): Promise<Response> {
+  const origin = req.headers.get("origin");
+  if (origin && origin !== new URL(deps.baseUrl).origin) return html(`<h1>Request refused</h1>`, 403);
+  const form = await req.formData();
+  const backend = String(form.get("backend") ?? "");
+  const agents = agentsFrom(form);
+  let target: StorageTarget;
+
+  if (backend === "postgres") {
+    const rawUrl = String(form.get("url") ?? "").trim();
+    const schema = clean(String(form.get("schema") ?? "satchel"), 60) || "satchel";
+    if (!/^[a-z_][a-z0-9_]*$/.test(schema)) {
+      return pickerPage(deps.baseUrl, "Schema name must use lowercase letters, numbers, and underscores.");
+    }
+    let pgUrl: string;
+    try {
+      pgUrl = checkPostgresUrl(rawUrl);
+    } catch (err) {
+      return pickerPage(deps.baseUrl, (err as Error).message);
+    }
+    target = { kind: "postgres", url: pgUrl, schema };
+  } else if (backend === "github") {
+    const repoRaw = clean(String(form.get("repo") ?? ""), 120);
+    const token = String(form.get("token") ?? "").trim();
+    const branch = clean(String(form.get("branch") ?? ""), 80) || undefined;
+    const prefix = clean(String(form.get("prefix") ?? ""), 120) || undefined;
+    const m = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(repoRaw);
+    if (!m || !token) return pickerPage(deps.baseUrl, "Enter a GitHub repository (owner/repo) and a personal access token.");
+    target = { kind: "github", owner: m[1], repo: m[2], token, ...(branch ? { branch } : {}), ...(prefix ? { prefix } : {}) };
+  } else {
+    return pickerPage(deps.baseUrl, "Choose a storage backend.");
+  }
+
+  let adapter: StorageAdapter;
+  try {
+    ({ adapter } = await openAny(deps, target));
+    await adapter.init();
+  } catch (err) {
+    return pickerPage(deps.baseUrl, `Couldn't connect to ${backend}: ${(err as Error).message}`);
+  }
+
+  const satchel = new Satchel(adapter);
+  const existingManifest = await satchel.storage.getManifest();
+  await satchel.init();
+  const grants = (await satchel.storage.getManifest())?.grants ?? [];
+  const added: string[] = [];
+  for (const agent of agents) {
+    if (!agent || agent === USER) continue;
+    const prev = grants.find((g) => g.agent === agent);
+    if (!prev) {
+      await satchel.grant(newGrant(agent));
+      added.push(agent);
+    } else {
+      const union = (a: readonly string[], b: readonly string[]) => [...new Set([...b, ...a])];
+      await satchel.grant({
+        ...prev,
+        read: union(DEFAULT_GRANT.read, prev.read) as AgentGrant["read"],
+        write: union(DEFAULT_GRANT.write, prev.write) as AgentGrant["write"],
+      });
+    }
+  }
+  const created = !existingManifest;
+  if (created) {
+    await satchel.write(
+      {
+        type: "thread",
+        title: "Try Satchel",
+        decided: [`Satchel is set up in my own ${target.kind === "github" ? "GitHub repo" : "Postgres database"}`],
+        open: ["Does context carry between my assistants?"],
+        next: "Add something here from one assistant, then ask another one about it",
+      },
+      { agent: USER },
+    );
+  }
+  const q = new URLSearchParams();
+  if (added.length) q.set("added", added.join(","));
+  if (created) q.set("welcome", "1");
+  const qs = q.toString();
+  return redirect(`/api/connect/manage${qs ? `?${qs}` : ""}`, [sessionCookieForTarget(deps, target)]);
+}
+
 /** A key for this agent's current grant. Every key minted for the same key id is equivalent. */
 function mintKey(deps: ConnectDeps, session: Session, grant: AgentGrant, storage?: StorageTarget): string {
   return sealCredential(
@@ -576,7 +687,7 @@ function mintKey(deps: ConnectDeps, session: Session, grant: AgentGrant, storage
       agent: grant.agent,
       kid: grant.tokenId,
       // After a move, new keys go straight to the database; old ones still work through the sheet.
-      storage: storage ?? { kind: "google-sheets", spreadsheetId: session.spreadsheetId, refreshToken: session.refreshToken },
+      storage: storage ?? sessionTarget(session),
       iat: new Date().toISOString(),
     },
     deps.key,
@@ -587,10 +698,11 @@ function pickerPage(baseUrl: string, error = ""): Response {
   const endpoint = `${baseUrl}/api/mcp`;
   return html(`
     <h1>Connect your assistants</h1>
-    <div class="callout ok"><p><strong>Connecting Claude, Cursor, or ChatGPT?</strong> Skip this form. Add <code>${esc(endpoint)}</code> as a remote MCP server and sign in with Google when the browser opens. The assistant then shows up on <a href="/api/connect/manage">Your Satchel</a> under its own name.</p></div>
-    <p class="lede">Use this form when an assistant asks for a key, or for Dots, which doesn't support MCP yet. Each one gets its own key, so you can see who wrote what and disconnect any of them later.</p>
+    <div class="callout ok"><p><strong>Connecting Claude, Cursor, or ChatGPT with Google?</strong> Skip this form. Add <code>${esc(endpoint)}</code> as a remote MCP server and sign in with Google when the browser opens. The assistant then shows up on <a href="/api/connect/manage">Your Satchel</a> under its own name.</p></div>
+    <p class="lede">Pick your storage below. Your context lives in storage <strong>you</strong> own — Google Sheets, Postgres, or a GitHub repo. Satchel never keeps a copy.</p>
     ${error ? `<div class="callout warn"><p>${esc(error)}</p></div>` : ""}
-    <form method="get" action="/api/connect">
+    <h2>Option 1: Google Sheets</h2>
+    <form method="get" action="/api/connect" class="card">
       ${agentPicker({ checked: SUGGESTED_AGENTS })}
       <div class="callout">
         <strong>What happens next</strong>
@@ -601,13 +713,48 @@ function pickerPage(baseUrl: string, error = ""): Response {
         </ol>
       </div>
       <div class="primary-row"><button>Continue with Google</button><a href="/api/connect?action=manage">Already set up? Manage your assistants</a></div>
-    </form>`);
+    </form>
+
+    <h2>Option 2: Bring your own storage (no Google account needed)</h2>
+    <details class="agent">
+      <summary><h3>Postgres (Supabase, Neon, or self-hosted) <span class="badge">No Google login</span></h3></summary>
+      <div class="body">
+        <p class="small">Paste your Postgres connection string. Satchel creates its tables in the schema you pick and seals the URL inside your session and assistant keys.</p>
+        <form method="post" action="/api/connect">
+          <input type="hidden" name="backend" value="postgres">
+          <label for="pg-url">Postgres connection URL</label>
+          <input id="pg-url" name="url" required placeholder="postgres://user:pass@host:5432/dbname?sslmode=require">
+          <label for="pg-schema">Schema <span class="muted">(default: satchel)</span></label>
+          <input id="pg-schema" name="schema" value="satchel" maxlength="60">
+          ${agentPicker({ checked: ["claude", "muse"] })}
+          <div class="primary-row"><button>Connect Postgres</button></div>
+        </form>
+      </div>
+    </details>
+
+    <details class="agent">
+      <summary><h3>GitHub Repo (Markdown + Git history) <span class="badge">No Google login</span></h3></summary>
+      <div class="body">
+        <p class="small">Store your Satchel as plain Markdown files in a private GitHub repo (Obsidian-friendly). Use a fine-grained Personal Access Token scoped to <strong>Contents: Read and write</strong> on that one repo.</p>
+        <form method="post" action="/api/connect">
+          <input type="hidden" name="backend" value="github">
+          <label for="gh-repo">Repository (owner/repo)</label>
+          <input id="gh-repo" name="repo" required placeholder="yourname/my-satchel">
+          <label for="gh-token">GitHub Personal Access Token</label>
+          <input id="gh-token" name="token" type="password" required placeholder="github_pat_…">
+          <label for="gh-branch">Branch <span class="muted">(optional, defaults to repo default)</span></label>
+          <input id="gh-branch" name="branch" placeholder="main">
+          ${agentPicker({ checked: ["claude", "muse"] })}
+          <div class="primary-row"><button>Connect GitHub Repo</button></div>
+        </form>
+      </div>
+    </details>`);
 }
 
 const signedOut = () =>
   html(`<h1>Sign in to manage your assistants</h1>
     <p class="lede">For your safety, this page signs you out after an hour.</p>
-    <div class="primary-row"><a href="/api/connect?action=manage"><button type="button">Sign in with Google</button></a><a href="/api/connect">New here? Start setup</a></div>`);
+    <div class="primary-row"><a href="/api/connect?action=manage"><button type="button">Sign in with Google</button></a><a href="/api/connect">Use Postgres, GitHub, or start setup</a></div>`);
 
 const ACCESS_LABEL: Record<string, string> = { preference: "preferences", memory: "memories", thread: "threads", message: "messages" };
 const accessText = (g: AgentGrant) =>
@@ -621,22 +768,38 @@ function relativeTime(iso: string): string {
   return `${Math.floor(diffS / 86400)}d ago`;
 }
 
+type GoogleSessionCookie = Extract<Session, { kind?: "google-sheets" }>;
+const isGoogleSession = (s: Session): s is GoogleSessionCookie => !s.kind || s.kind === "google-sheets";
+
+async function openSession(
+  deps: ConnectDeps,
+  session: Session,
+): Promise<{ satchel: Satchel; google?: GoogleSession; moved?: MovedTo; movedTarget?: StorageTarget }> {
+  if (isGoogleSession(session)) {
+    const google = await deps.googleFromRefresh(session.refreshToken);
+    const opened = await openPrivate(deps, google, session.spreadsheetId);
+    return { ...opened, google };
+  }
+  const { adapter } = await openAny(deps, sessionTarget(session));
+  return { satchel: new Satchel(adapter) };
+}
+
 async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Response> {
   const session = readSession(req, deps);
   if (!session) return signedOut();
-  let google: GoogleSession;
+  let opened: { satchel: Satchel; google?: GoogleSession; moved?: MovedTo; movedTarget?: StorageTarget };
   try {
-    google = await deps.googleFromRefresh(session.refreshToken);
+    opened = await openSession(deps, session);
   } catch {
     return html(
-      `<h1>Your Google session expired</h1>
-       <p class="lede">Sign in again to manage your assistants and spaces.</p>
-       <div class="primary-row"><a href="/api/connect?action=manage"><button type="button">Sign in with Google</button></a></div>`,
+      `<h1>Your session expired</h1>
+       <p class="lede">Sign in or reconnect your storage to manage your assistants and spaces.</p>
+       <div class="primary-row"><a href="/api/connect?action=manage"><button type="button">Sign in with Google</button></a><a href="/api/connect">Connect Postgres or GitHub</a></div>`,
       200,
       [clearSession],
     );
   }
-  const { satchel, moved, movedTarget } = await openPrivate(deps, google, session.spreadsheetId);
+  const { satchel, moved, movedTarget } = opened;
   const [manifest, allRecords, retired, log, openConflicts] = await Promise.all([
     satchel.manifest(),
     satchel.list(USER).catch(() => []),
@@ -701,7 +864,7 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
     : addedNames.length
       ? `<div class="callout ok"><p><strong>${esc(listNames(addedNames))} ${addedNames.length > 1 ? "are" : "is"} ready to connect.</strong> Follow the steps below.</p></div>`
       : "";
-  const sheetUrl = `https://docs.google.com/spreadsheets/d/${esc(session.spreadsheetId)}`;
+  const sheetUrl = isGoogleSession(session) ? `https://docs.google.com/spreadsheets/d/${esc(session.spreadsheetId)}` : "";
   const connected = manifest.grants.map((g) => g.agent);
 
   // Shared spaces section (with members & owner remove controls)
@@ -917,9 +1080,14 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
         </div>`
       : `<p class="muted">Nothing saved yet. Tell a connected assistant something about your preferences or current plans.</p>`;
 
-  const lede = moved
-    ? `Everything your assistants share lives in your own database (${esc(moved.label ?? "Postgres")}), since ${esc(moved.at.slice(0, 10))}. <a href="${sheetUrl}" target="_blank" rel="noopener">Your old sheet</a> stays in your Drive as a backup, frozen at the move.`
-    : `Everything your assistants share lives in <a href="${sheetUrl}" target="_blank" rel="noopener">your Satchel storage</a>, in your own Google Drive.`;
+  const lede =
+    session.kind === "postgres"
+      ? `Everything your assistants share lives in your own Postgres database (<strong>${esc(postgresLabel(session.url, session.schema ?? "satchel"))}</strong>).`
+      : session.kind === "github"
+        ? `Everything your assistants share lives in your GitHub repo <a href="https://github.com/${esc(session.owner)}/${esc(session.repo)}" target="_blank" rel="noopener">${esc(session.owner)}/${esc(session.repo)}</a>.`
+        : moved
+          ? `Everything your assistants share lives in your own database (${esc(moved.label ?? "Postgres")}), since ${esc(moved.at.slice(0, 10))}. <a href="${sheetUrl}" target="_blank" rel="noopener">Your old sheet</a> stays in your Drive as a backup, frozen at the move.`
+          : `Everything your assistants share lives in <a href="${sheetUrl}" target="_blank" rel="noopener">your Satchel storage</a>, in your own Google Drive.`;
   const byId = new Map<string, ContextRecord>();
   for (const r of [...allRecords, ...retired]) byId.set(r.id, r);
   const retiredBy = new Map<string, { agent: string; at: string }>();
@@ -966,7 +1134,7 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
      ${okMsg ? `<div class="callout ok"><p>${esc(okMsg)}</p></div>` : ""}
      ${done ? `<div class="callout ok"><p>${esc(done)}</p></div>` : ""}
      ${notice ? `<div class="callout warn"><p>${esc(notice)}</p></div>` : ""}
-     ${storageSection(moved)}
+     ${isGoogleSession(session) ? storageSection(moved) : ""}
      ${conflictsHtml}
      ${suggestionsHtml}
      ${firstSyncHtml}
@@ -1006,13 +1174,13 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
   if (action === "signout") return redirect("/", [clearSession]);
   const session = readSession(req, deps);
   if (!session) return signedOut();
-  let google: GoogleSession;
+  let opened: { satchel: Satchel; google?: GoogleSession };
   try {
-    google = await deps.googleFromRefresh(session.refreshToken);
+    opened = await openSession(deps, session);
   } catch {
-    return html(`<h1>Your Google session expired</h1><p><a href="/api/connect?action=manage">Sign in again</a></p>`, 200, [clearSession]);
+    return html(`<h1>Your session expired</h1><p><a href="/api/connect">Connect again</a></p>`, 200, [clearSession]);
   }
-  const { satchel } = await openPrivate(deps, google, session.spreadsheetId);
+  const { satchel, google } = opened;
   const manifest = await satchel.manifest();
   const back = (q: Record<string, string> = {}) => redirect(`/api/connect/manage${Object.keys(q).length ? `?${new URLSearchParams(q)}` : ""}${q.show ? `#agent-${q.show}` : ""}`);
 
@@ -1022,8 +1190,14 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
     for (const a of agents) await satchel.grant(newGrant(a));
     return back({ added: agents.join(",") });
   }
-  if (action === "move") return moveAction(form, deps, google, session);
-  if (action === "move-space") return moveSpaceAction(form, deps, google, session);
+  if (action === "move") {
+    if (!google || !isGoogleSession(session)) return back({ notice: "Already using direct storage." });
+    return moveAction(form, deps, google, session);
+  }
+  if (action === "move-space") {
+    if (!google || !isGoogleSession(session)) return back({ notice: "Move to Postgres applies to Google Sheets spaces." });
+    return moveSpaceAction(form, deps, google, session);
+  }
   if (action === "leave-space") {
     const spaceId = String(form.get("spaceId") ?? "");
     const link = (manifest.spaces ?? []).find((s) => s.id === spaceId);
@@ -1032,11 +1206,7 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
       priv: satchel,
       spaceId,
       key: deps.key,
-      openSpace: async (target) => {
-        if (target.kind === "postgres") return openPostgres(deps, target.url, target.schema ?? "satchel").adapter;
-        if (target.kind === "google-sheets") return google.openSheet(target.spreadsheetId);
-        throw new ValidationError("That space can't be opened from here");
-      },
+      openSpace: async (target) => (await openAny(deps, target)).adapter,
     });
     return back({ ok: `Left "${link.name}". Your private Satchel is untouched.` });
   }
@@ -1053,7 +1223,7 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
     const shared = new Satchel(opened.adapter);
     await shared.removeMember(memberId);
     let driveNote = "";
-    if (email && EMAIL.test(email) && google.unshare && target.kind === "google-sheets") {
+    if (email && EMAIL.test(email) && google?.unshare && target.kind === "google-sheets") {
       await google.unshare(target.spreadsheetId, email).catch(() => {
         driveNote = " (Couldn't revoke Google Drive sharing automatically — remove them in Drive too.)";
       });
@@ -1278,7 +1448,7 @@ async function reachPostgres(deps: ConnectDeps, rawUrl: string, schema: string):
 const countText = (r: { records: number; caughtUp: number }) =>
   `${r.records} record${r.records === 1 ? "" : "s"}${r.caughtUp ? `, plus ${r.caughtUp} change${r.caughtUp === 1 ? "" : "s"} made during the move` : ""}`;
 
-async function moveAction(form: FormData, deps: ConnectDeps, google: GoogleSession, session: Session): Promise<Response> {
+async function moveAction(form: FormData, deps: ConnectDeps, google: GoogleSession, session: GoogleSessionCookie): Promise<Response> {
   const schema = clean(String(form.get("schema") ?? ""), 63).toLowerCase() || "satchel";
   const { url, handle } = await reachPostgres(deps, String(form.get("url") ?? ""), schema);
   const result = await moveStore({
@@ -1291,7 +1461,7 @@ async function moveAction(form: FormData, deps: ConnectDeps, google: GoogleSessi
   return redirect(`/api/connect/manage?${new URLSearchParams({ done: `Moved ${countText(result)} to your database. Your assistants keep working with the keys they have.` })}`);
 }
 
-async function moveSpaceAction(form: FormData, deps: ConnectDeps, google: GoogleSession, session: Session): Promise<Response> {
+async function moveSpaceAction(form: FormData, deps: ConnectDeps, google: GoogleSession, session: GoogleSessionCookie): Promise<Response> {
   const { satchel: priv } = await openPrivate(deps, google, session.spreadsheetId);
   const spaceId = String(form.get("space") ?? "");
   const link = (await priv.manifest()).spaces?.find((s) => s.id === spaceId);
