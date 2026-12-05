@@ -61,6 +61,21 @@ export function openJson<T>(token: string, key: Buffer, prefix: string): T | nul
   }
 }
 
+const TARGET_PREFIX = "spc1_";
+
+/**
+ * Seal one member's storage access for a shared space, to keep in their
+ * private manifest. Only the server key can open it, so the token or
+ * database password isn't readable in the user's sheet.
+ */
+export function sealTarget(target: StorageTarget, key: Buffer): string {
+  return sealJson(target, key, TARGET_PREFIX);
+}
+
+export function openTarget(sealed: string, key: Buffer): StorageTarget | null {
+  return openJson<StorageTarget>(sealed, key, TARGET_PREFIX);
+}
+
 /** Seal a credential with AES-256-GCM. Output is URL-safe. */
 export function sealCredential(cred: AgentCredential, key: Buffer): string {
   return sealJson(cred, key, PREFIX);

@@ -1,4 +1,4 @@
-import { ulid } from "ulid";
+import { monotonicFactory } from "ulid";
 import { VersionConflictError, type StorageAdapter } from "./adapter.js";
 import {
   FORMAT_VERSION,
@@ -6,10 +6,13 @@ import {
   type ContextRecord,
   type LogEvent,
   type Manifest,
+  type Member,
+  type MemberRole,
   type MemoryKind,
   type MessageRecord,
   type RecordType,
   type Sensitivity,
+  type SpaceLink,
   type Source,
   type Status,
 } from "./types.js";
@@ -22,6 +25,19 @@ export const SYSTEM = "satchel";
 
 /** Message `to` value that reaches every agent the user has connected. */
 export const ALL_AGENTS = "*";
+/** Message `to` value that reaches every member's agents in a shared space. */
+export const ALL_MEMBERS = "all";
+
+/** What a member's agents may do in a shared space, by role. */
+export const ROLE_GRANTS: Record<MemberRole, { read: RecordType[]; write: RecordType[] }> = {
+  owner: { read: ["preference", "memory", "thread", "message"], write: ["preference", "memory", "thread", "message"] },
+  editor: { read: ["preference", "memory", "thread", "message"], write: ["preference", "memory", "thread", "message"] },
+  reader: { read: ["preference", "memory", "thread", "message"], write: [] },
+};
+
+/** `mem_B/muse` → `mem_B`; a plain agent name has no member. */
+export const memberOf = (agent: string): string | undefined =>
+  agent.includes("/") ? agent.slice(0, agent.indexOf("/")) : undefined;
 
 export const MESSAGE_DEFAULT_DAYS = 30;
 export const MESSAGE_MAX_DAYS = 90;
@@ -55,6 +71,8 @@ export interface RecordInput {
   decided?: string[];
   open?: string[];
   next?: string;
+  /** Threads in a shared space: a memberId or member name who owns the next step. */
+  assignee?: string;
 }
 
 export interface WriteOptions {
@@ -88,6 +106,9 @@ export class ValidationError extends Error {
     this.name = "ValidationError";
   }
 }
+
+// Ids sort by creation order even within one millisecond, so "oldest first" holds.
+const ulid = monotonicFactory();
 
 const now = () => new Date().toISOString();
 
@@ -160,6 +181,15 @@ export class Satchel {
       throw new ValidationError("Messages are sent with sendMessage and can't be edited; send a reply instead");
     }
     await this.checkWrite(opts.agent, input.type);
+    const manifest = await this.storage.getManifest();
+    if (manifest?.space?.kind === "shared") {
+      if (input.sensitivity === "private") {
+        throw new ValidationError("A shared space can't hold private records; keep those in your own Satchel");
+      }
+      if (input.assignee) input = { ...input, assignee: this.resolveMember(manifest, input.assignee) };
+    } else if (input.assignee) {
+      throw new ValidationError("assignee is only for threads in a shared space");
+    }
     const idempotencyKey = opts.idempotencyKey ?? ulid();
     const existing = input.id ? await this.storage.get(input.id) : null;
 
@@ -250,8 +280,11 @@ export class Satchel {
       to ??= original.source.agent;
     }
     if (!to) throw new ValidationError("Say who the message is for: an agent name, \"user\", or \"*\" for every agent");
+    const manifest = await this.storage.getManifest();
+    if (manifest?.space?.kind === "shared") to = this.resolveRecipient(manifest, to);
     const recipients = await this.recipients();
-    if (to !== ALL_AGENTS && to !== USER && !recipients.includes(to)) {
+    const memberAgent = manifest?.space?.kind === "shared" && manifest.members?.some((m) => m.memberId === memberOf(to!));
+    if (to !== ALL_AGENTS && to !== USER && !recipients.includes(to) && !memberAgent) {
       throw new ValidationError(
         `"${to}" isn't connected to this Satchel or can't read messages. You can message: ${[...recipients, USER, ALL_AGENTS].join(", ")}`,
       );
@@ -308,7 +341,7 @@ export class Satchel {
       .filter((m): m is MessageRecord => m.type === "message")
       .filter(
         (m) =>
-          (m.to === agent || (m.to === ALL_AGENTS && agent !== USER)) &&
+          (agent === USER ? m.to === USER : addressedTo(m, agent)) &&
           m.source.agent !== agent &&
           !expired(m, at) &&
           (opts.includeRead || !m.readBy.includes(agent)),
@@ -341,7 +374,7 @@ export class Satchel {
       let done = false;
       for (let attempt = 0; attempt < 3 && !done; attempt++) {
         const m = await this.storage.get(id);
-        if (m?.type !== "message" || (agent !== USER && !(m.to === agent || m.to === ALL_AGENTS))) {
+        if (m?.type !== "message" || (agent !== USER && !addressedTo(m, agent))) {
           skipped.push({ id, reason: "not a message addressed to you" });
           done = true;
           break;
@@ -405,10 +438,144 @@ export class Satchel {
     return removed;
   }
 
-  /** Agents that can receive messages: those granted read on messages. */
+  /**
+   * Who a message can be addressed to: agents granted read on messages, and
+   * in a shared space also each member (all their agents) and "all".
+   */
   async recipients(): Promise<string[]> {
     const manifest = await this.storage.getManifest();
-    return (manifest?.grants ?? []).filter((g) => g.read.includes("message")).map((g) => g.agent);
+    const agents = (manifest?.grants ?? []).filter((g) => g.read.includes("message")).map((g) => g.agent);
+    if (manifest?.space?.kind !== "shared") return agents;
+    return [...agents, ...(manifest.members ?? []).map((m) => m.memberId), ALL_MEMBERS];
+  }
+
+  /** What `agent` may read and write here, after role limits. */
+  async access(agent: string): Promise<AgentGrant | undefined> {
+    return this.grantFor(agent);
+  }
+
+  async manifest(): Promise<Manifest> {
+    return this.requireManifest();
+  }
+
+  // ---- Spaces -------------------------------------------------------------
+
+  /**
+   * The person this private Satchel belongs to. Creates their memberId the
+   * first time, so older Satchels can join shared spaces without migrating.
+   */
+  async owner(name?: string): Promise<{ memberId: string; name: string }> {
+    const manifest = await this.requireManifest();
+    if (manifest.space?.kind === "shared") throw new ValidationError("A shared space has members, not an owner record");
+    if (manifest.owner) {
+      if (name && manifest.owner.name !== name) {
+        manifest.owner = { ...manifest.owner, name };
+        await this.storage.setManifest(manifest);
+      }
+      return manifest.owner;
+    }
+    manifest.owner = { memberId: `mem_${ulid()}`, name: name || "Me" };
+    await this.storage.setManifest(manifest);
+    return manifest.owner;
+  }
+
+  /** Turn an empty store into a shared space owned by `owner`. */
+  async initShared(
+    space: { id?: string; name: string },
+    owner: { memberId: string; name: string },
+    agents: string[] = [],
+  ): Promise<Manifest> {
+    await this.storage.init();
+    const existing = await this.storage.getManifest();
+    if (existing?.space?.kind === "shared") return existing;
+    if ((await this.storage.list()).length > 0) throw new ValidationError("A shared space must start empty");
+    const manifest: Manifest = {
+      format: "satchel",
+      formatVersion: FORMAT_VERSION,
+      createdAt: this.clock(),
+      space: { id: space.id ?? `spc_${ulid()}`, name: space.name, kind: "shared" },
+      members: [],
+      grants: [],
+    };
+    await this.storage.setManifest(manifest);
+    await this.addMember(owner, "owner", agents);
+    return this.requireManifest();
+  }
+
+  /**
+   * Add or update a member of a shared space and grant their agents what
+   * their role allows. A member's agents write as `${memberId}/${agent}`.
+   */
+  async addMember(person: { memberId: string; name: string }, role: MemberRole, agents: string[] = []): Promise<Member> {
+    const manifest = await this.requireShared();
+    const members = manifest.members ?? [];
+    const prior = members.find((m) => m.memberId === person.memberId);
+    if (prior?.role === "owner") role = "owner";
+    else if (role === "owner" && members.some((m) => m.role === "owner")) role = "editor";
+    const member: Member = { memberId: person.memberId, name: person.name, role, joinedAt: prior?.joinedAt ?? this.clock() };
+    manifest.members = members.filter((m) => m.memberId !== person.memberId).concat(member);
+    const prefix = `${person.memberId}/`;
+    // Agents listed here get explicit grants; any other agent of this member gets its role's access.
+    manifest.grants = manifest.grants
+      .filter((g) => !g.agent.startsWith(prefix))
+      .concat(agents.map((a) => ({ agent: prefix + a, ...ROLE_GRANTS[role] })));
+    await this.storage.setManifest(manifest);
+    return member;
+  }
+
+  /** Remove a member and every grant of their agents. The owner can't be removed; they delete the space instead. */
+  async removeMember(memberId: string): Promise<void> {
+    const manifest = await this.requireShared();
+    const member = manifest.members?.find((m) => m.memberId === memberId);
+    if (!member) return;
+    if (member.role === "owner") throw new ValidationError("The owner can't be removed; transfer or delete the space");
+    manifest.members = manifest.members!.filter((m) => m.memberId !== memberId);
+    manifest.grants = manifest.grants.filter((g) => memberOf(g.agent) !== memberId);
+    await this.storage.setManifest(manifest);
+  }
+
+  /** Private space: remember a shared space this user joined. */
+  async linkSpace(link: SpaceLink): Promise<void> {
+    const manifest = await this.requireManifest();
+    if (manifest.space?.kind === "shared") throw new ValidationError("Spaces are listed in your own Satchel, not a shared one");
+    manifest.spaces = (manifest.spaces ?? []).filter((s) => s.id !== link.id).concat(link);
+    await this.storage.setManifest(manifest);
+  }
+
+  async unlinkSpace(id: string): Promise<void> {
+    const manifest = await this.requireManifest();
+    manifest.spaces = (manifest.spaces ?? []).filter((s) => s.id !== id);
+    await this.storage.setManifest(manifest);
+  }
+
+  /** "Alex", "alex" or "mem_B" → "mem_B". */
+  private resolveMember(manifest: Manifest, who: string): string {
+    const members = manifest.members ?? [];
+    const found =
+      members.find((m) => m.memberId === who) ??
+      members.find((m) => m.name.toLowerCase() === who.trim().toLowerCase());
+    if (!found) {
+      throw new ValidationError(`No member "${who}" in this space. Members: ${members.map((m) => m.name).join(", ")}`);
+    }
+    return found.memberId;
+  }
+
+  /** In a shared space, accept member names: "Alex" → "mem_B", "Alex/muse" → "mem_B/muse". */
+  private resolveRecipient(manifest: Manifest, to: string): string {
+    if (to === USER) throw new ValidationError("In a shared space, name the member (or \"all\") instead of \"user\"");
+    if (to === ALL_AGENTS || to === ALL_MEMBERS) return to;
+    const [who, agent] = to.split("/", 2);
+    const members = manifest.members ?? [];
+    const known = members.some((m) => m.memberId === who) || members.some((m) => m.name.toLowerCase() === who.toLowerCase());
+    if (!known) return to;
+    const memberId = this.resolveMember(manifest, who);
+    return agent ? `${memberId}/${agent}` : memberId;
+  }
+
+  private async requireShared(): Promise<Manifest> {
+    const manifest = await this.requireManifest();
+    if (manifest.space?.kind !== "shared") throw new ValidationError("Not a shared space");
+    return manifest;
   }
 
   /** Conflicts still waiting for the user: the stored record has not changed since. */
@@ -463,13 +630,16 @@ export class Satchel {
       }
       case "thread": {
         const prev = existing?.type === "thread" ? existing : undefined;
-        return {
+        const thread: ContextRecord = {
           ...base,
           type: "thread",
           decided: pick(input.decided, prev?.decided ?? []),
           open: pick(input.open, prev?.open ?? []),
           next: pick(input.next, prev?.next ?? ""),
         };
+        const assignee = pick(input.assignee, prev?.assignee);
+        if (assignee) thread.assignee = assignee;
+        return thread;
       }
       case "message":
         throw new ValidationError("Messages are sent with sendMessage");
@@ -482,9 +652,25 @@ export class Satchel {
     if (!grant?.write.includes(type)) throw new AccessDeniedError(agent, "write", type);
   }
 
+  /**
+   * The agent's grant. In a shared space it also needs its member to still be
+   * a member, and a member can never do more than their role allows: a
+   * removed member's agents fail closed even if a stale grant remains.
+   */
   private async grantFor(agent: string): Promise<AgentGrant | undefined> {
     const manifest = await this.storage.getManifest();
-    return manifest?.grants.find((g) => g.agent === agent);
+    const explicit = manifest?.grants.find((g) => g.agent === agent);
+    if (manifest?.space?.kind !== "shared") return explicit;
+    const member = manifest.members?.find((m) => m.memberId === memberOf(agent));
+    if (!member) return undefined;
+    const allowed = ROLE_GRANTS[member.role];
+    // Without a narrower grant, each of a member's agents gets what their role allows.
+    const grant = explicit ?? { agent, ...allowed };
+    return {
+      agent,
+      read: grant.read.filter((t) => allowed.read.includes(t)),
+      write: grant.write.filter((t) => allowed.write.includes(t)),
+    };
   }
 
   private async requireManifest(): Promise<Manifest> {
@@ -494,8 +680,14 @@ export class Satchel {
   }
 }
 
-/** An agent sees messages sent to it, to every agent, or sent by it. */
-const canSee = (m: MessageRecord, agent: string) =>
-  m.to === agent || m.to === ALL_AGENTS || m.source.agent === agent;
+/** Whether a message is for this agent: by name, by its member, or to everyone. */
+const addressedTo = (m: MessageRecord, agent: string) =>
+  m.to === agent ||
+  m.to === ALL_AGENTS ||
+  m.to === ALL_MEMBERS ||
+  (memberOf(agent) !== undefined && m.to === memberOf(agent));
+
+/** An agent sees messages addressed to it, or sent by it. */
+const canSee = (m: MessageRecord, agent: string) => addressedTo(m, agent) || m.source.agent === agent;
 
 const expired = (m: MessageRecord, at: string) => m.expiresAt <= at;

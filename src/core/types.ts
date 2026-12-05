@@ -1,5 +1,5 @@
 /** Format version written into every manifest and export. */
-export const FORMAT_VERSION = 2;
+export const FORMAT_VERSION = 3;
 
 export type RecordType = "preference" | "memory" | "thread" | "message";
 export const RECORD_TYPES: readonly RecordType[] = ["preference", "memory", "thread", "message"];
@@ -54,6 +54,8 @@ export interface ThreadRecord extends BaseRecord {
   decided: string[];
   open: string[];
   next: string;
+  /** In a shared space: the memberId who owns the next step. */
+  assignee?: string;
 }
 
 /**
@@ -65,7 +67,11 @@ export interface ThreadRecord extends BaseRecord {
  */
 export interface MessageRecord extends BaseRecord {
   type: "message";
-  /** Recipient agent name, "user" for the person, or "*" for every agent. */
+  /**
+   * Recipient: an agent name, "user" for the person, or "*" for every agent.
+   * In a shared space also a memberId (all of that member's agents), a full
+   * writer name such as "mem_B/muse", or "all" (everyone in the space).
+   */
   to: string;
   /** The message this answers, if any. */
   replyTo?: string;
@@ -103,9 +109,41 @@ export interface AgentGrant {
   write: RecordType[];
 }
 
+export type SpaceKind = "private" | "shared";
+export type MemberRole = "owner" | "editor" | "reader";
+
+/** A person in a shared space. No email is stored in the space. */
+export interface Member {
+  /** Stable random id, e.g. mem_01J…. Agents of this member write as `${memberId}/${agent}`. */
+  memberId: string;
+  name: string;
+  role: MemberRole;
+  joinedAt: string;
+}
+
+/**
+ * A shared space this user belongs to, kept in their PRIVATE manifest so
+ * joining a space never needs a new connector. `target` is this member's own
+ * storage access for that space, sealed with the server key.
+ */
+export interface SpaceLink {
+  id: string;
+  name: string;
+  target: string;
+  joinedAt: string;
+}
+
 export interface Manifest {
   format: "satchel";
   formatVersion: number;
   createdAt: string;
   grants: AgentGrant[];
+  /** Absent in older manifests, which read as a private space. */
+  space?: { id: string; name: string; kind: SpaceKind };
+  /** Private space: who this Satchel belongs to. */
+  owner?: { memberId: string; name: string };
+  /** Shared space: its members. */
+  members?: Member[];
+  /** Private space: the shared spaces this user has joined. */
+  spaces?: SpaceLink[];
 }

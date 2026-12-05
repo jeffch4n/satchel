@@ -1,6 +1,20 @@
 # Shared spaces
 
-**Status:** proposal, not built yet. Builds on the [format spec](https://claude.ai/artifact/CNTECvBNqxEZTmRqjgViUi) and the code on `main`.
+**Status:** built on `main`, except where [What's built](#whats-built) says otherwise. Builds on the [format spec](https://claude.ai/artifact/CNTECvBNqxEZTmRqjgViUi).
+
+## What's built
+
+| Piece | Status |
+| --- | --- |
+| Format v3: manifest `space`, `members`, `owner`, `spaces`; `thread.assignee`; member-addressed messages | Built |
+| Several spaces per connector, through the space list in the private manifest (no new connector on join) | Built |
+| Tools: `satchel_spaces`, and `space` on every tool; privacy rules enforced by the server | Built |
+| Google Sheets: create a space and invite by email (`/api/connect/space`), join through the Google Picker (`/api/connect/join`) | Built; needs the Drive API enabled and `GOOGLE_API_KEY` / `GOOGLE_APP_ID` |
+| Postgres: create, invite with a login per member, join, remove (`scripts/space.ts`) | Built |
+| Leave a space, remove a member | Built in `scripts/space.ts`. For a Sheets space, removing someone's Drive sharing is still a manual step in Google Drive |
+| Setup app screens (activity, per-space permissions grid, undo) | Not built; the app doesn't exist yet |
+| Append operations on threads (`addOpen`, `addDecided`), Sheets read-back check, hand-edit hashes | Not built |
+| Owner transfer | Not built |
 
 ## The idea
 
@@ -54,7 +68,7 @@ The record types and rules from the format spec stay as they are, including the 
 
 A version 1 or 2 manifest reads as a private space with one implicit owner, so existing Satchels keep working unchanged.
 
-Each member controls their own agents' grants. A member can't widen another member's grants, and an agent's grant can never exceed its member's role.
+By default every agent of a member gets what the member's role allows, so an assistant connected later works in the member's spaces without another step. An explicit grant for `memberId/agent` narrows that agent further. An agent's access can never exceed its member's role, and a removed member's agents are refused even if a stale grant is left behind.
 
 ### Messages between members
 
@@ -71,7 +85,7 @@ Notes between people's agents use the existing `message` record type (the agent 
 ### Additions to existing types
 
 - `thread.assignee`: optional `memberId` for who owns the next step. Handoffs say "Next step (Alex): book the pediatrician".
-- `source.member`: on every record and log line written in a shared space, so the sheet and the history say "written by Alex's Muse", not just "muse".
+- No separate `source.member`: in a shared space an agent always writes as `memberId/agent` (for example `mem_B/muse`), so every record and log line already says whose agent wrote it, and tools show it as "Alex's muse".
 
 ### Sensitivity in shared spaces
 
@@ -127,9 +141,9 @@ A member whose private space is in Sheets can join a shared space in Postgres an
 
 ## The stateless MCP server with several spaces
 
-Today each credential (`sat1_…`) seals one agent name and one storage target. Shared spaces keep the server stateless by putting the list of spaces in the credential.
+Each credential (`sat1_…`) still seals one agent name and the user's private storage. The list of shared spaces lives in the private manifest (`spaces`), each entry holding that member's own access to the space, sealed with the server key. The server reads the private manifest, then opens a listed space only when a call needs it. Joining a space therefore needs no new connector. This was the open question below; the manifest won.
 
-### Credential v2
+<details><summary>The alternative considered: a credential that lists every space</summary>
 
 ```ts
 interface AgentCredentialV2 {
@@ -152,10 +166,12 @@ Sealed with `SATCHEL_SECRET` (AES-256-GCM) like v1, prefix `sat2_`. v1 credentia
 
 **Joining a space changes the credential.** When Alex joins a space, the app re-mints a credential for each of Alex's agents. MCP agents need the new credential pasted in once. To avoid that, the credential can instead carry a **space list pointer**: one extra row in the member's private space (`spaces` list in the manifest, holding only space ids and their storage targets, sealed with the server key). The server reads the private manifest first, then opens the listed spaces. Joining then needs no re-paste. This costs one extra storage read per request; recommended as the default once there's more than one space.
 
+</details>
+
 ### Per request
 
 1. Open the credential. Reject if invalid.
-2. Work out which spaces the call needs: the `space` argument, or for `satchel_handoff` and `satchel_list` without one, all spaces in the credential.
+2. Work out which spaces the call needs: the `space` argument, or for `satchel_handoff`, `satchel_list` and `satchel_inbox` without one, every space in the private manifest.
 3. Open only those spaces, in parallel, each with its own target.
 4. Load each space's manifest and check the agent's grant (`memberId/agent`) and the member's role. A space where the member was removed fails closed for that space only.
 5. Answer, close every connection, keep nothing.
@@ -222,7 +238,7 @@ Recommendation: ship shared spaces first, watch whether people want faster repli
 
 ## Open questions
 
-1. Should `satchel_handoff` include shared spaces by default, or only when the user mentions the space? Default included is more useful; default off is more private. Proposed: included, clearly labeled.
+1. Should `satchel_handoff` include shared spaces by default, or only when the user mentions the space? Built as proposed: included, one labeled section per space.
 2. Should members be able to set their own preferences in a shared space ("Alex: no cilantro"), or should those stay private and be shared deliberately? Proposed: allowed, written as preferences with `source.member`.
 3. Is a per-space "who can invite" setting needed in v1, or is owner-only enough? Proposed: owner-only.
-4. Does the space list live in the credential (simpler, needs re-paste on join) or in the private manifest (one more read per request, no re-paste)? Proposed: manifest.
+4. Does the space list live in the credential or in the private manifest? Built: the manifest.
