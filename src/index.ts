@@ -5,6 +5,8 @@ export * from "./core/files.js";
 export * from "./core/fs.js";
 export * from "./core/handoff.js";
 export * from "./core/capture.js";
+export * from "./core/profile.js";
+export * from "./core/recall.js";
 export * from "./server/credentials.js";
 export * from "./server/handler.js";
 export * from "./server/connect.js";

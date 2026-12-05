@@ -103,7 +103,8 @@ export function buildMcpServer(
     {
       instructions:
         "Satchel is the user's own shared context across their AI assistants. " +
-        "Call satchel_handoff at the start of a task to pick up where the user left off. " +
+        "Call satchel_handoff at the start of a task. It is a short standing profile (who the user is, timezone, tone, a few preferences, the active thread, and the records those decisions rest on), not the whole store. " +
+        "To look up a specific fact, trip, or decision, call satchel_recall. Prefer that over satchel_list, which dumps everything you can read. " +
         "Never re-ask something listed as decided. A bracketed id is a record that decision rests on: open it with satchel_get before you replace the item, and when you decide something, cite those records. " +
         "Write back what you learn with satchel_write, " +
         "sending the version you read as ifVersion. When a fact changed, including a suggestion, pass supersedes with the old record's id and version so the old one becomes history and drops out of the handoff. " +
@@ -153,8 +154,9 @@ export function buildMcpServer(
     {
       title: "Pick up where the user left off",
       description:
-        "Returns unread messages, the active thread (decided items, with the record ids they rest on, still open, next step), " +
-        "a few memories behind that thread, and preferences. One section per shared space. Call this first.",
+        "Call this first. Returns unread messages, a short standing profile (identity, timezone, tone, a bounded set of preferences), " +
+        "the active thread with the record ids behind decided items, and a few memories behind that thread. One section per shared space. " +
+        "It is not the whole store; use satchel_recall to look something up.",
       inputSchema: {
         threadId: z.string().optional().describe("A specific thread; defaults to the most recently updated"),
         space: SPACE,
@@ -184,13 +186,53 @@ export function buildMcpServer(
     {
       title: "List shared context",
       description:
-        "Lists the current preferences, memories, threads and messages this assistant is allowed to read, in every space unless you name one. Superseded and forgotten records are left out.",
+        "Lists the current preferences, memories, threads and messages this assistant is allowed to read, in every space unless you name one. " +
+        "Superseded and forgotten records are left out. This is still a full dump of what's current; use satchel_recall to find something.",
       inputSchema: { type: TYPE.optional(), space: SPACE },
     },
     async ({ type, space }) => {
       try {
         const results = await across(space, async (h, s) => (await s.list(h.agent, type as RecordType | undefined)).map(tag(h)));
         return json(results.flatMap((r) => ("error" in r ? [] : r.value)));
+      } catch (err) {
+        return fail((err as Error).message);
+      }
+    },
+  );
+
+  server.registerTool(
+    "satchel_recall",
+    {
+      title: "Look up relevant context",
+      description:
+        "Returns the records most relevant to a query, best match first. Use this for a specific fact, trip, or decision; the handoff is only the standing profile. " +
+        "On Postgres this is full-text search. On a Sheet or other store it is a keyword match. " +
+        "Searches every space unless you name one. Private, superseded, and forgotten records are left out, and only types you can read. " +
+        "score is 1 for the closest match in that space.",
+      inputSchema: {
+        query: z.string().min(1).max(500).describe("What to look up, in plain words"),
+        limit: z.number().int().min(1).max(25).optional().describe("How many matches to return. Default 8"),
+        type: TYPE.optional().describe("Only this record type"),
+        space: SPACE,
+      },
+    },
+    async ({ query, limit, type, space }) => {
+      const q = query.trim();
+      if (!q) return fail("Say what to look up");
+      try {
+        const results = await across(space, async (h, s) => {
+          const hits = await s.recall(h.agent, q, {
+            limit,
+            types: type ? [type as RecordType] : undefined,
+          });
+          return hits.map((hit) => ({ score: hit.score, record: tag(h)(hit.record) }));
+        });
+        const merged = results
+          .flatMap((r) => ("error" in r ? [] : r.value))
+          .sort((a, b) => b.score - a.score || b.record.updatedAt.localeCompare(a.record.updatedAt))
+          .slice(0, limit ?? 8);
+        const errors = results.flatMap((r) => ("error" in r ? [{ space: r.h.id, name: r.h.name, error: r.error }] : []));
+        return json({ results: merged, ...(errors.length ? { errors } : {}) });
       } catch (err) {
         return fail((err as Error).message);
       }

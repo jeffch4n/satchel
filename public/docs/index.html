@@ -96,7 +96,7 @@
     <p><strong>If Dots lets you add a custom MCP server or connector</strong>, add it exactly like Muse, with Dots's own token, so each assistant is credited for what it writes.</p>
     <p><strong>If it doesn't</strong>, use the copy-paste handoff. It gives Dots the same picture, one paste at a time:</p>
     <ol>
-      <li>On <a href="/api/connect/manage">Your Satchel</a>, open Dots and copy the <strong>Handoff for Dots</strong>. It's a short text: unread messages, what's decided (with the record each decision rests on), a few related memories, what's still open, the next step, and your preferences. (Or ask a connected assistant like Muse for <em>"a Satchel handoff I can paste into Dots"</em>.)</li>
+      <li>On <a href="/api/connect/manage">Your Satchel</a>, open Dots and copy the <strong>Handoff for Dots</strong>. It's a short profile: who you are, your timezone and tone, a few preferences, what's decided (with the record each decision rests on), a few related memories, what's still open, and the next step. It is not everything in your Satchel. (Or ask a connected assistant like Muse for <em>"a Satchel handoff I can paste into Dots"</em>.)</li>
       <li>Paste that text into Dots and carry on.</li>
       <li>At the end, ask Dots for a short "Satchel note", and paste it into the box under Dots on Your Satchel. It's saved as a memory from Dots, so your other assistants see it.</li>
     </ol>
@@ -114,8 +114,9 @@
     <h3 id="tools">What agents can do</h3>
     <table>
       <tr><th>Tool</th><th>What it does</th></tr>
-      <tr><td><code>satchel_handoff</code></td><td>Pick up where you left off: unread messages, the active thread, the record ids behind decided items, a few related memories, and your preferences. Agents call this first.</td></tr>
-      <tr><td><code>satchel_list</code>, <code>satchel_get</code></td><td>Read records the agent has been granted.</td></tr>
+      <tr><td><code>satchel_handoff</code></td><td>Pick up where you left off. A short standing profile (who you are, timezone, tone, a few preferences) plus the active thread, the record ids behind decided items, a few related memories, and unread messages. Agents call this first. It is not your whole Satchel. Replaced or forgotten facts are left out.</td></tr>
+      <tr><td><code>satchel_recall</code></td><td>Look something up. Returns the current records most relevant to a question, best match first. On Postgres this is full-text search; on a Sheet it matches keywords. Replaced or forgotten facts are left out.</td></tr>
+      <tr><td><code>satchel_list</code>, <code>satchel_get</code></td><td>Read current records the agent has been granted. <code>satchel_list</code> is that dump; recall is the way to find one thing.</td></tr>
       <tr><td><code>satchel_write</code></td><td>Add or update a preference, memory or thread. On a thread, <code>cite</code> attaches the record ids a decision rests on. <code>supersedes</code> names records this fact replaces, including suggestions.</td></tr>
       <tr><td><code>satchel_capture</code></td><td>Turn a chunk of conversation into a few suggestions (preferences, memories, decisions), each quoting what you said. You confirm or dismiss them on <a href="/api/connect/manage">Your Satchel</a>.</td></tr>
       <tr><td><code>satchel_forget</code></td><td>Preview, then hide records that are no longer true, including suggestions. They stay in your storage until you restore them.</td></tr>
@@ -123,6 +124,7 @@
       <tr><td><code>satchel_spaces</code></td><td>List your <a href="#shared-spaces">shared spaces</a>. Every other tool takes an optional <code>space</code>.</td></tr>
       <tr><td><code>satchel_wake_setup</code></td><td>Register where to <a href="#a2a">wake</a> the agent when a message arrives.</td></tr>
     </table>
+    <p>A preference or memory titled <strong>Name</strong>, <strong>Timezone</strong>, or <strong>Tone</strong> (or starting with "Call me") is kept in that profile on every handoff. Other preferences are included up to a point, confirmed and newer ones first. The rest stays stored until an assistant looks it up.</p>
     <p>Satchel enforces a few rules no matter what an agent asks:</p>
     <ul>
       <li>Agents can't erase a record. Forgetting hides it after a preview, and you can restore it on Your Satchel. A write can also name the records it replaces; those stay as history.</li>

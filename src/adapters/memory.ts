@@ -3,9 +3,12 @@ import {
   VersionConflictError,
   type PutResult,
   type RecordWrite,
+  type SearchHit,
+  type SearchOptions,
   type StorageAdapter,
 } from "../core/adapter.js";
-import type { ContextRecord, LogEvent, Manifest, RecordType } from "../core/types.js";
+import { keywordSearch } from "../core/recall.js";
+import { isCurrent, type ContextRecord, type LogEvent, type Manifest, type RecordType } from "../core/types.js";
 
 const clone = <T>(value: T): T => structuredClone(value);
 
@@ -34,6 +37,11 @@ export class MemoryAdapter implements StorageAdapter {
       .filter((r) => !type || r.type === type)
       .sort((a, b) => a.id.localeCompare(b.id))
       .map(clone);
+  }
+
+  /** Keyword match. There is no index; the store is already in memory. */
+  async search(query: string, opts: SearchOptions): Promise<SearchHit[]> {
+    return keywordSearch((await this.list()).filter(isCurrent), query, opts);
   }
 
   async get(id: string): Promise<ContextRecord | null> {
