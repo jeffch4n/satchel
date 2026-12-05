@@ -311,9 +311,19 @@ export async function handleConnect(req: Request, deps: ConnectDeps): Promise<Re
   try {
     if (path.endsWith("/callback")) return await callback(req, url, scoped, redirectUri);
     if (path.endsWith("/manage")) return req.method === "POST" ? await manageAction(req, scoped) : await manage(req, url, scoped);
-    if (path.endsWith("/space")) return spaceForm({ signedIn: Boolean(readSession(req, scoped)) });
+    if (path.endsWith("/space")) {
+      if (req.method === "POST") return await directCreateSpace(req, scoped);
+      const s = readSession(req, scoped);
+      const tab = s?.kind === "postgres" ? "postgres" : s?.kind === "github" ? "github" : "google";
+      return spaceForm({ signedIn: Boolean(s), activeTab: tab });
+    }
     if (path.endsWith("/join") && req.method === "POST") return await finishJoin(req, scoped);
-    if (path.endsWith("/join") && !url.searchParams.get("name")) return joinForm(url);
+    if (path.endsWith("/join") && !url.searchParams.get("name")) {
+      const s = readSession(req, scoped);
+      const hasSheet = SHEET_ID.test(url.searchParams.get("space") ?? "");
+      const tab = hasSheet ? "google" : s?.kind === "postgres" ? "postgres" : s?.kind === "github" ? "github" : "google";
+      return joinForm(url, { signedIn: Boolean(s), activeTab: tab });
+    }
     if (path.endsWith("/connect") && req.method === "POST") return await directConnect(req, scoped);
     if (path.endsWith("/connect") && url.searchParams.get("action") === "create-space") {
       const existingSession = readSession(req, scoped);
@@ -501,8 +511,126 @@ async function callback(req: Request, url: URL, deps: ConnectDeps, redirectUri: 
   return html(spacePicker(deps.picker!, google.accessToken, state.spaceId, ticket, connectors), 200, [...clearCookie, session]);
 }
 
+async function directCreateSpace(req: Request, deps: ConnectDeps): Promise<Response> {
+  if (!isAllowedOrigin(req, deps.baseUrl)) return html(`<h1>Request refused</h1>`, 403);
+  const session = readSession(req, deps);
+  const form = await req.formData();
+  const backend = String(form.get("backend") ?? "");
+  const tab: "google" | "postgres" | "github" = backend === "github" ? "github" : "postgres";
+  const spaceName = clean(String(form.get("space") ?? ""));
+  const yourName = clean(String(form.get("name") ?? ""));
+  if (!session) {
+    return spaceForm(
+      {
+        space: spaceName,
+        name: yourName,
+        activeTab: tab,
+        error: "Connect your private Satchel first on /api/connect so this shared space can be linked to your assistants.",
+      },
+      400,
+    );
+  }
+  if (!spaceName || !yourName) {
+    return spaceForm({ space: spaceName, name: yourName, signedIn: true, activeTab: tab, error: "Name the space and yourself." }, 400);
+  }
+  let target: StorageTarget;
+  if (backend === "postgres") {
+    const rawUrl = String(form.get("url") ?? "").trim();
+    const schema = clean(String(form.get("schema") ?? ""), 63).toLowerCase() || `space_${spaceName.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "shared"}`;
+    let pgUrl: string;
+    try {
+      pgUrl = checkPostgresUrl(rawUrl);
+    } catch (err) {
+      return spaceForm({ space: spaceName, name: yourName, signedIn: true, activeTab: "postgres", error: (err as Error).message }, 400);
+    }
+    if (!SCHEMA.test(schema)) {
+      return spaceForm({ space: spaceName, name: yourName, signedIn: true, activeTab: "postgres", error: "Schema name must use lowercase letters, digits, and underscores." }, 400);
+    }
+    target = { kind: "postgres", url: pgUrl, schema };
+  } else if (backend === "github") {
+    const repoRaw = clean(String(form.get("repo") ?? ""), 120);
+    const token = String(form.get("token") ?? "").trim();
+    const branch = clean(String(form.get("branch") ?? ""), 80) || undefined;
+    const m = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(repoRaw);
+    if (!m || !token) {
+      return spaceForm({ space: spaceName, name: yourName, signedIn: true, activeTab: "github", error: "Enter a GitHub repository (owner/repo) and a personal access token." }, 400);
+    }
+    target = { kind: "github", owner: m[1], repo: m[2], token, ...(branch ? { branch } : {}) };
+  } else {
+    return spaceForm({ signedIn: true, error: "Choose a storage backend." }, 400);
+  }
+
+  const { satchel: priv } = await openSession(deps, session);
+  const { adapter: spaceAdapter } = await openAny(deps, target);
+  await spaceAdapter.init();
+  const link = await createSpace({
+    priv,
+    key: deps.key,
+    spaceName,
+    yourName,
+    space: { adapter: spaceAdapter, target },
+  });
+  const whereHtml =
+    target.kind === "github"
+      ? `<p>It lives in <a href="https://github.com/${esc(target.owner)}/${esc(target.repo)}" target="_blank" rel="noopener">${esc(target.owner)}/${esc(target.repo)}</a>. Add collaborators to that repo on GitHub, then have them join at <a href="/api/connect/join">/api/connect/join</a> using the <strong>GitHub Repo</strong> tab.</p>`
+      : `<p>It lives in your Postgres database (schema <code>${esc(target.schema ?? "satchel")}</code>). Share a database login for that schema with people you invite, then have them join at <a href="/api/connect/join">/api/connect/join</a> using the <strong>Postgres</strong> tab.</p>`;
+  return html(
+    `<h1>${esc(link.name)} is ready</h1>
+     ${whereHtml}
+     <p><a href="/api/connect/manage#spaces">Back to your Satchel</a></p>`,
+  );
+}
+
 async function finishJoin(req: Request, deps: ConnectDeps): Promise<Response> {
   const form = await req.formData();
+  const backend = String(form.get("backend") ?? "");
+  if (backend === "postgres" || backend === "github") {
+    if (!isAllowedOrigin(req, deps.baseUrl)) return html(`<h1>Request refused</h1>`, 403);
+    const session = readSession(req, deps);
+    const yourName = clean(String(form.get("name") ?? ""));
+    if (!session) {
+      return joinForm(new URL(req.url), {
+        activeTab: backend,
+        error: "Connect your private Satchel first on /api/connect, then come back to join this shared space.",
+      });
+    }
+    if (!yourName) {
+      return joinForm(new URL(req.url), { signedIn: true, activeTab: backend, error: "Enter your name as others will see it." });
+    }
+    let target: StorageTarget;
+    if (backend === "postgres") {
+      const rawUrl = String(form.get("url") ?? "").trim();
+      const schema = clean(String(form.get("schema") ?? ""), 63).toLowerCase() || "satchel";
+      let pgUrl: string;
+      try {
+        pgUrl = checkPostgresUrl(rawUrl);
+      } catch (err) {
+        return joinForm(new URL(req.url), { signedIn: true, activeTab: "postgres", error: (err as Error).message });
+      }
+      if (!SCHEMA.test(schema)) {
+        return joinForm(new URL(req.url), { signedIn: true, activeTab: "postgres", error: "Schema name must use lowercase letters, digits, and underscores." });
+      }
+      target = { kind: "postgres", url: pgUrl, schema };
+    } else {
+      const repoRaw = clean(String(form.get("repo") ?? ""), 120);
+      const token = String(form.get("token") ?? "").trim();
+      const branch = clean(String(form.get("branch") ?? ""), 80) || undefined;
+      const m = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(repoRaw);
+      if (!m || !token) {
+        return joinForm(new URL(req.url), { signedIn: true, activeTab: "github", error: "Enter a GitHub repository (owner/repo) and a personal access token." });
+      }
+      target = { kind: "github", owner: m[1], repo: m[2], token, ...(branch ? { branch } : {}) };
+    }
+    const { satchel: priv } = await openSession(deps, session);
+    const { adapter: spaceAdapter } = await openAny(deps, target);
+    const link = await joinSpace({ priv, key: deps.key, yourName, space: { adapter: spaceAdapter, target } });
+    const members = ((await spaceAdapter.getManifest())?.members ?? []).map((m) => m.name);
+    return html(
+      `<h1>You joined ${esc(link.name)}</h1>
+       <p>Members: ${members.map(esc).join(", ")}. Your assistants can now read and leave messages there; nothing from your own Satchel is shared unless you ask.</p>
+       <p><a href="/api/connect/manage#spaces">Back to your Satchel</a></p>`,
+    );
+  }
   const ticket = openJson<JoinTicket>(String(form.get("ticket") ?? ""), deps.key, TICKET_PREFIX);
   if (!ticket || ticket.exp < Date.now()) return html(`<h1>This page expired</h1><p>Open the invite link again.</p>`, 400);
   const picked = String(form.get("fileId") ?? "");
@@ -961,10 +1089,16 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
             </form>
           </details>`
         : "";
+      const targetBadge =
+        live?.kind === "postgres"
+          ? `<span class="badge ok">Postgres</span>`
+          : live?.kind === "github"
+            ? `<span class="badge ok">GitHub</span>`
+            : `<span class="badge">Google Sheet</span>`;
       return `<div class="space-card">
         <div class="space-card-head">
           <div>
-            <strong>${esc(sp.name)}</strong> <span class="badge">${esc(sp.id)}</span>
+            <strong>${esc(sp.name)}</strong> ${targetBadge} <span class="badge">${esc(sp.id)}</span>
           </div>
           ${leaveBtn}
         </div>
@@ -1499,56 +1633,143 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
 }
 
 const spaceForm = (
-  vals: { space?: string; name?: string; invite?: string; role?: "editor" | "reader"; signedIn?: boolean; error?: string } = {},
+  vals: {
+    space?: string;
+    name?: string;
+    invite?: string;
+    role?: "editor" | "reader";
+    signedIn?: boolean;
+    activeTab?: "google" | "postgres" | "github";
+    error?: string;
+  } = {},
   status = 200,
-) =>
-  html(
+) => {
+  const tab = vals.activeTab ?? "google";
+  const panel = (id: "google" | "postgres" | "github") => (tab === id ? "" : " hidden");
+  const sel = (id: "google" | "postgres" | "github") => (tab === id ? ' aria-selected="true"' : ' aria-selected="false"');
+  return html(
     `<h1>Create a shared space</h1>
-    <p class="lede">A shared space is a separate store that your assistants and the people you invite (and their assistants) can all use. Nothing from your own Satchel goes there unless you ask.</p>
+    <p class="lede">A shared space is a separate store — in <strong>Google Sheets</strong>, <strong>Postgres</strong>, or a <strong>GitHub repo</strong> — that your assistants and the people you invite can all use. Nothing from your own Satchel goes there unless you ask.</p>
     ${vals.error ? `<div class="callout warn"><p>${esc(vals.error)}</p></div>` : ""}
-    <form method="get" action="/api/connect" class="card">
-      <input type="hidden" name="action" value="create-space">
-      <label for="space">Space name</label><input id="space" name="space" required maxlength="60" placeholder="Home" value="${esc(vals.space ?? "")}">
-      <label for="name">Your name, as others will see it</label><input id="name" name="name" required maxlength="60" value="${esc(vals.name ?? "")}">
-      <label for="invite">Invite by email (comma separated)</label><input id="invite" name="invite" placeholder="alex@example.com" value="${esc(vals.invite ?? "")}">
-      <label for="role">Permission for invited people</label>
-      <select id="role" name="role" style="display:block;width:100%;font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:inherit;margin-top:4px">
-        <option value="editor"${vals.role !== "reader" ? " selected" : ""}>Editor — can read and write</option>
-        <option value="reader"${vals.role === "reader" ? " selected" : ""}>Reader — read-only</option>
-      </select>
-      <button>${vals.signedIn ? "Create shared space" : "Sign in with Google and create"}</button>
-    </form>`,
+    <div class="switcher" role="tablist" aria-label="Choose space storage" data-switcher="space-storage">
+      <button type="button" role="tab" data-panel="sp-google"${sel("google")}>Google Sheets</button>
+      <button type="button" role="tab" data-panel="sp-postgres"${sel("postgres")}>Postgres</button>
+      <button type="button" role="tab" data-panel="sp-github"${sel("github")}>GitHub Repo</button>
+    </div>
+
+    <div id="sp-google" class="switch-panel" role="tabpanel"${panel("google")}>
+      <form method="get" action="/api/connect" class="card">
+        <input type="hidden" name="action" value="create-space">
+        <label for="space">Space name</label><input id="space" name="space" required maxlength="60" placeholder="Home" value="${esc(vals.space ?? "")}">
+        <label for="name">Your name, as others will see it</label><input id="name" name="name" required maxlength="60" value="${esc(vals.name ?? "")}">
+        <label for="invite">Invite by email (comma separated)</label><input id="invite" name="invite" placeholder="alex@example.com" value="${esc(vals.invite ?? "")}">
+        <label for="role">Permission for invited people</label>
+        <select id="role" name="role">
+          <option value="editor"${vals.role !== "reader" ? " selected" : ""}>Editor — can read and write</option>
+          <option value="reader"${vals.role === "reader" ? " selected" : ""}>Reader — read-only</option>
+        </select>
+        <div class="primary-row"><button>${vals.signedIn ? "Create shared space" : "Sign in with Google and create"}</button></div>
+      </form>
+    </div>
+
+    <div id="sp-postgres" class="switch-panel" role="tabpanel"${panel("postgres")}>
+      <form method="post" action="/api/connect/space" class="card">
+        <input type="hidden" name="backend" value="postgres">
+        <p class="small">Store this shared space in your own Postgres database (Supabase, Neon, or self-hosted) — no Google account required.</p>
+        <label for="pg-space">Space name</label><input id="pg-space" name="space" required maxlength="60" placeholder="Home" value="${esc(vals.space ?? "")}">
+        <label for="pg-name">Your name, as others will see it</label><input id="pg-name" name="name" required maxlength="60" value="${esc(vals.name ?? "")}">
+        <label for="pg-sp-url">Postgres connection URL</label><input id="pg-sp-url" name="url" type="password" required placeholder="postgres://user:pass@host:5432/dbname?sslmode=require">
+        <label for="pg-sp-schema">Schema <span class="muted">(optional, e.g. space_home)</span></label><input id="pg-sp-schema" name="schema" maxlength="63" placeholder="space_home">
+        <div class="primary-row"><button>Create Postgres space</button></div>
+      </form>
+    </div>
+
+    <div id="sp-github" class="switch-panel" role="tabpanel"${panel("github")}>
+      <form method="post" action="/api/connect/space" class="card">
+        <input type="hidden" name="backend" value="github">
+        <p class="small">Store this shared space as plain Markdown files in a private GitHub repo. Add teammates or family as repo collaborators so they can join.</p>
+        <label for="gh-space">Space name</label><input id="gh-space" name="space" required maxlength="60" placeholder="Home" value="${esc(vals.space ?? "")}">
+        <label for="gh-name">Your name, as others will see it</label><input id="gh-name" name="name" required maxlength="60" value="${esc(vals.name ?? "")}">
+        <label for="gh-sp-repo">Repository (owner/repo)</label><input id="gh-sp-repo" name="repo" required placeholder="yourname/home-satchel">
+        <label for="gh-sp-token">GitHub Personal Access Token</label><input id="gh-sp-token" name="token" type="password" required placeholder="github_pat_…">
+        <label for="gh-sp-branch">Branch <span class="muted">(optional)</span></label><input id="gh-sp-branch" name="branch" placeholder="main">
+        <div class="primary-row"><button>Create GitHub space</button></div>
+      </form>
+    </div>`,
     status,
   );
+};
 
-const joinForm = (url: URL) => {
+const joinForm = (
+  url: URL,
+  opts: { signedIn?: boolean; activeTab?: "google" | "postgres" | "github"; error?: string } = {},
+) => {
   const space = url.searchParams.get("space") ?? "";
   const title = clean(url.searchParams.get("title"), 60);
   const from = clean(url.searchParams.get("from"), 60);
   const hasSpace = SHEET_ID.test(space);
+  const tab = opts.activeTab ?? "google";
+  const panel = (id: "google" | "postgres" | "github") => (tab === id ? "" : " hidden");
+  const sel = (id: "google" | "postgres" | "github") => (tab === id ? ' aria-selected="true"' : ' aria-selected="false"');
   const heading = title ? `Join “${esc(title)}”` : "Join a shared space";
   const sub =
     from && title
       ? `${esc(from)} invited you to <strong>${esc(title)}</strong>. Sign in with Google, then pick the shared sheet in the picker so Satchel can open that one file.`
-      : "Sign in with Google, then pick the shared sheet so Satchel can open that one file. If you don't have a Satchel yet, one is created for you.";
+      : "Join a shared space stored in <strong>Google Sheets</strong>, <strong>Postgres</strong>, or a <strong>GitHub repo</strong>.";
   return html(`<h1>${heading}</h1>
     <p class="lede">${sub}</p>
-    <div class="callout">
-      <strong>What happens next</strong>
-      <ol>
-        <li>You sign in with Google. While Satchel is in testing, Google says it <em>hasn't verified this app</em>: choose <strong>Advanced</strong>, then <strong>Go to Satchel</strong>.</li>
-        <li>A Google Picker opens so you can select the shared sheet${title ? ` (<strong>Satchel: ${esc(title)}</strong>)` : ""} — Satchel never sees anything else in your Drive.</li>
-      </ol>
+    ${opts.error ? `<div class="callout warn"><p>${esc(opts.error)}</p></div>` : ""}
+    ${
+      hasSpace
+        ? ""
+        : `<div class="switcher" role="tablist" aria-label="Choose space storage" data-switcher="join-storage">
+            <button type="button" role="tab" data-panel="jn-google"${sel("google")}>Google Sheets</button>
+            <button type="button" role="tab" data-panel="jn-postgres"${sel("postgres")}>Postgres</button>
+            <button type="button" role="tab" data-panel="jn-github"${sel("github")}>GitHub Repo</button>
+          </div>`
+    }
+
+    <div id="jn-google" class="switch-panel" role="tabpanel"${panel("google")}>
+      <div class="callout">
+        <strong>What happens next</strong>
+        <ol>
+          <li>You sign in with Google. While Satchel is in testing, Google says it <em>hasn't verified this app</em>: choose <strong>Advanced</strong>, then <strong>Go to Satchel</strong>.</li>
+          <li>A Google Picker opens so you can select the shared sheet${title ? ` (<strong>Satchel: ${esc(title)}</strong>)` : ""} — Satchel never sees anything else in your Drive.</li>
+        </ol>
+      </div>
+      <form method="get" action="/api/connect/join" class="card">
+        ${
+          hasSpace
+            ? `<input type="hidden" name="space" value="${esc(space)}">`
+            : `<label for="space">Invite link or shared sheet ID</label><input id="space" name="space" required maxlength="300" placeholder="Paste the invite link you received">`
+        }
+        <label for="name">Your name, as others will see it</label><input id="name" name="name" required maxlength="60" placeholder="Alex">
+        <div class="primary-row"><button>Sign in with Google</button></div>
+      </form>
     </div>
-    <form method="get" action="/api/connect/join" class="card">
-      ${
-        hasSpace
-          ? `<input type="hidden" name="space" value="${esc(space)}">`
-          : `<label for="space">Invite link or shared sheet ID</label><input id="space" name="space" required maxlength="300" placeholder="Paste the invite link you received">`
-      }
-      <label for="name">Your name, as others will see it</label><input id="name" name="name" required maxlength="60" placeholder="Alex">
-      <button>Sign in with Google</button>
-    </form>`);
+
+    <div id="jn-postgres" class="switch-panel" role="tabpanel"${panel("postgres")}>
+      <form method="post" action="/api/connect/join" class="card">
+        <input type="hidden" name="backend" value="postgres">
+        <p class="small">Paste the Postgres connection URL and schema shared with you. Requires an active Satchel session (<a href="/api/connect">connect yours first</a> if you haven't yet).</p>
+        <label for="jn-pg-url">Postgres connection URL</label><input id="jn-pg-url" name="url" type="password" required placeholder="postgres://member:pass@host:5432/dbname?sslmode=require">
+        <label for="jn-pg-schema">Schema</label><input id="jn-pg-schema" name="schema" required maxlength="63" placeholder="space_home">
+        <label for="jn-pg-name">Your name, as others will see it</label><input id="jn-pg-name" name="name" required maxlength="60" placeholder="Alex">
+        <div class="primary-row"><button>Join Postgres space</button></div>
+      </form>
+    </div>
+
+    <div id="jn-github" class="switch-panel" role="tabpanel"${panel("github")}>
+      <form method="post" action="/api/connect/join" class="card">
+        <input type="hidden" name="backend" value="github">
+        <p class="small">Enter the shared GitHub repository you were invited to and your fine-grained Personal Access Token (<strong>Contents: Read and write</strong>).</p>
+        <label for="jn-gh-repo">Repository (owner/repo)</label><input id="jn-gh-repo" name="repo" required placeholder="yourname/home-satchel">
+        <label for="jn-gh-token">GitHub Personal Access Token</label><input id="jn-gh-token" name="token" type="password" required placeholder="github_pat_…">
+        <label for="jn-gh-branch">Branch <span class="muted">(optional)</span></label><input id="jn-gh-branch" name="branch" placeholder="main">
+        <label for="jn-gh-name">Your name, as others will see it</label><input id="jn-gh-name" name="name" required maxlength="60" placeholder="Alex">
+        <div class="primary-row"><button>Join GitHub space</button></div>
+      </form>
+    </div>`);
 };
 
 const SCHEMA = /^[a-z_][a-z0-9_]{0,62}$/;

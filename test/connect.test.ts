@@ -540,4 +540,76 @@ describe("shared spaces in the browser", () => {
     expect(emptyRes.headers.get("location")).toContain("notice=");
     expect(await satchel.list(USER, "preference")).toHaveLength(1);
   });
+
+  it("creates and joins a GitHub Repo shared space without Google sign-in", async () => {
+    const repos = new Map<string, FakeGitHubClient>();
+    const repoOf = (key: string) => {
+      let c = repos.get(key);
+      if (!c) repos.set(key, (c = new FakeGitHubClient()));
+      return c;
+    };
+    const { d } = deps();
+    d.google = async () => {
+      throw new Error("Google OAuth must not be called");
+    };
+    d.googleFromRefresh = async () => {
+      throw new Error("Google refresh must not be called");
+    };
+    d.github = (t) => new GitHubAdapter(repoOf(`${t.owner}/${t.repo}`));
+
+    // Jeff connects his private GitHub Satchel
+    const jeffStart = await handleConnect(
+      new Request(`${base}/api/connect`, {
+        method: "POST",
+        headers: { origin: base },
+        body: new URLSearchParams({ backend: "github", repo: "jeff/private", token: "pat-j", agent: "muse" }),
+      }),
+      d,
+    );
+    const { session: jeffSession } = await landOnManage(d, jeffStart);
+
+    // /api/connect/space shows all 3 storage options
+    const spaceUi = await (await handleConnect(new Request(`${base}/api/connect/space`, { headers: { cookie: jeffSession } }), d)).text();
+    expect(spaceUi).toContain("Google Sheets");
+    expect(spaceUi).toContain("Postgres");
+    expect(spaceUi).toContain("GitHub Repo");
+
+    // Jeff creates a GitHub shared space
+    const created = await handleConnect(
+      new Request(`${base}/api/connect/space`, {
+        method: "POST",
+        headers: { cookie: jeffSession, origin: base },
+        body: new URLSearchParams({ backend: "github", space: "Home", name: "Jeff", repo: "jeff/home-space", token: "pat-j" }),
+      }),
+      d,
+    );
+    expect(created.status).toBe(200);
+    expect(await created.text()).toContain("Home is ready");
+
+    // Alex connects her private GitHub Satchel and joins jeff/home-space
+    const alexStart = await handleConnect(
+      new Request(`${base}/api/connect`, {
+        method: "POST",
+        headers: { origin: base },
+        body: new URLSearchParams({ backend: "github", repo: "alex/private", token: "pat-a", agent: "claude" }),
+      }),
+      d,
+    );
+    const { session: alexSession } = await landOnManage(d, alexStart);
+    const joined = await handleConnect(
+      new Request(`${base}/api/connect/join`, {
+        method: "POST",
+        headers: { cookie: alexSession, origin: base },
+        body: new URLSearchParams({ backend: "github", name: "Alex", repo: "jeff/home-space", token: "pat-a" }),
+      }),
+      d,
+    );
+    expect(joined.status).toBe(200);
+    expect(await joined.text()).toContain("Members: Jeff, Alex");
+
+    // Manage page renders the GitHub storage badge on the Shared Space card
+    const manageHtml = await (await handleConnect(new Request(`${base}/api/connect/manage`, { headers: { cookie: alexSession } }), d)).text();
+    expect(manageHtml).toContain("Home");
+    expect(manageHtml).toContain(">GitHub<");
+  });
 });
