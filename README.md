@@ -13,6 +13,7 @@ Satchel keeps one body of context (preferences, memories and active threads) in 
 | `src/adapters/sheets.ts` | Google Sheets backend for beginners: one spreadsheet, a tab per record type |
 | `src/adapters/postgres.ts` | Postgres backend for advanced users (works with Supabase and Neon) |
 | `src/adapters/memory.ts` | In-memory reference adapter |
+| `src/a2a/` | A2A: Agent Card, JSON-RPC endpoint, and wake-ups (push notifications) |
 | `test/conformance.ts` | The suite any adapter must pass, including your own |
 
 ## Rules Satchel enforces
@@ -63,13 +64,17 @@ conformance("my-store", async () => new MyStoreAdapter(/* a fresh, empty store *
 
 ## MCP server (step 3)
 
-Agents that support remote MCP (Grok, Grok Bot, Muse) connect to one stateless serverless function, `api/mcp.ts`. It keeps nothing between requests:
+Agents that support remote MCP (Grok, Grok Bot, Muse) connect to one stateless serverless function, `api/mcp/index.ts`. It keeps nothing between requests:
 
 1. The agent sends its Satchel credential (`Authorization: Bearer sat1_…`, or as the last URL segment for clients that only take a URL).
 2. The function decrypts it with `SATCHEL_SECRET` (AES-256-GCM). Inside are the agent's name and the user's own storage location and token.
 3. It connects to the user's Sheet or Postgres, applies the user's grants, answers, and disconnects.
 
-Tools: `satchel_handoff` (unread messages, decided, still open, next step, plus preferences), `satchel_list`, `satchel_get`, `satchel_write`, and the agent inbox: `satchel_send_message`, `satchel_inbox`, `satchel_mark_read`. A message waits in the user's own storage until the recipient next calls Satchel; nothing is pushed. With shared spaces (`satchel_spaces`, and a `space` argument on every tool), different people's assistants can message each other and share threads; see [docs/SHARED-SPACES.md](docs/SHARED-SPACES.md). Agents can't delete, can't read private records, and can't confirm anything without the user's word or evidence.
+Tools: `satchel_handoff` (unread messages, decided, still open, next step, plus preferences), `satchel_list`, `satchel_get`, `satchel_write`, and the agent inbox: `satchel_send_message`, `satchel_inbox`, `satchel_mark_read`, `satchel_wake_setup`. A message is saved in the user's own storage. If the recipient registered an A2A endpoint, Satchel wakes it right away; otherwise the recipient sees it on its next check. With shared spaces (`satchel_spaces`, and a `space` argument on every tool), different people's assistants can message each other and share threads; see [docs/SHARED-SPACES.md](docs/SHARED-SPACES.md). Agents can't delete, can't read private records, and can't confirm anything without the user's word or evidence.
+
+## A2A
+
+Satchel is also an [A2A](https://a2a-protocol.org) agent (protocol 1.0, plus 0.3 for older agents). Its Agent Card is at `/.well-known/agent-card.json`, and its JSON-RPC endpoint is `/api/a2a`, with the same `sat1_` credential. Any A2A agent can leave a message in the user's inbox, and any agent that registers a push endpoint gets woken when a message arrives for it. See [docs/A2A.md](docs/A2A.md).
 
 Deploy on Vercel with three environment variables: `SATCHEL_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (see `.env.example`). Never commit real values: this repository is public, and CI runs a secret scan.
 

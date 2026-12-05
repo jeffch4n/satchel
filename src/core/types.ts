@@ -59,9 +59,9 @@ export interface ThreadRecord extends BaseRecord {
 }
 
 /**
- * A note one agent leaves in another agent's inbox. Agents can't be reached
- * from outside, so a message waits in the user's own storage until the
- * recipient next calls Satchel. The sender is `source.agent`.
+ * A note one agent leaves in another agent's inbox. It waits in the user's
+ * own storage until the recipient next calls Satchel, and Satchel wakes the
+ * recipient over A2A if it registered an endpoint. The sender is `source.agent`.
  *
  * The text never changes after sending; only `readBy` grows.
  */
@@ -107,6 +107,37 @@ export interface AgentGrant {
   read: RecordType[];
   /** Record types the agent may write. */
   write: RecordType[];
+  /**
+   * Where to wake this agent when a message arrives for it (A2A). Optional:
+   * an agent without one checks its inbox on a schedule or when the user
+   * next talks to it.
+   */
+  wake?: WakeEndpoint[];
+}
+
+/**
+ * An A2A endpoint Satchel calls to wake an agent when a message arrives.
+ * Kept in the user's own manifest. Its credentials are sealed with the
+ * server key, so the user's storage never holds them in readable form.
+ */
+export interface WakeEndpoint {
+  id: string;
+  /**
+   * "webhook": an A2A push notification (HTTP POST of a task update).
+   * "a2a": Satchel calls the agent's own A2A server with SendMessage.
+   */
+  mode: "webhook" | "a2a";
+  /** HTTPS only. For "a2a", the agent's JSON-RPC URL or its Agent Card URL. */
+  url: string;
+  /** The A2A version the receiver speaks: "1.0" or "0.3". */
+  protocolVersion: "1.0" | "0.3";
+  /** Sealed token and Authorization header for the receiver (satw1_…). */
+  secret?: string;
+  createdAt: string;
+  /** Consecutive failed deliveries; the endpoint is skipped after too many. */
+  failures?: number;
+  lastError?: string;
+  lastErrorAt?: string;
 }
 
 export type SpaceKind = "private" | "shared";

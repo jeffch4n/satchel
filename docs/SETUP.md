@@ -62,6 +62,10 @@ While your Google app is in Testing mode, add the other person as a test user to
 
 Postgres users can do the same from the terminal with `scripts/space.ts` (create, invite, join, remove, leave).
 
+## 7. Wake agents with A2A (optional)
+
+Satchel's A2A Agent Card is at `<SATCHEL_URL>/.well-known/agent-card.json`. An agent that can receive A2A push notifications can ask to be woken when a message arrives: in chat, ask it to call `satchel_wake_setup` with its HTTPS endpoint, or point its A2A client at the card and register a push notification config with the same Satchel token. Agents that can't be woken see messages on their next check. Details: [A2A.md](A2A.md).
+
 ## Moving to Postgres later
 
 `migrate()` copies everything, including versions and history, from the sheet to any Postgres (Supabase and Neon work). Then mint new connectors that point at it with `scripts/mint.ts`.

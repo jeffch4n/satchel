@@ -17,6 +17,10 @@ export interface HandlerDeps {
   key: Buffer;
   /** Connect to the user's storage. Overridable for tests. */
   openStorage: (target: StorageTarget) => Promise<OpenedStorage>;
+  /** Outbound HTTP for A2A wake-ups. Overridable for tests. */
+  fetch?: typeof fetch;
+  /** DNS lookup used to refuse private addresses. Overridable for tests. */
+  resolve?: (host: string) => Promise<string[]>;
 }
 
 /** Default deps from environment variables, for deployment. */
@@ -72,7 +76,7 @@ export async function handleMcpRequest(req: Request, deps: HandlerDeps): Promise
   try {
     const satchel = new Satchel(storage.adapter);
     const shared = await sharedSpaces(satchel, cred.agent, deps, opened);
-    const server = buildMcpServer(satchel, cred.agent, shared);
+    const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless
       enableJsonResponse: true,

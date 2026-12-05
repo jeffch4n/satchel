@@ -15,6 +15,7 @@
 | Setup app screens (activity, per-space permissions grid, undo) | Not built; the app doesn't exist yet |
 | Append operations on threads (`addOpen`, `addDecided`), Sheets read-back check, hand-edit hashes | Not built |
 | Owner transfer | Not built |
+| A2A wake-ups in a shared space, using endpoints in the space's own manifest | Built (see [A2A.md](A2A.md)) |
 
 ## The idea
 

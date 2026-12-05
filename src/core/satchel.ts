@@ -17,6 +17,9 @@ import {
   type Status,
 } from "./types.js";
 
+/** Ids sort in creation order, even for records made in the same millisecond. */
+const ulid = monotonicFactory();
+
 /** The agent name used for edits the user makes themselves (app, sheet, CLI). */
 export const USER = "user";
 
@@ -106,9 +109,6 @@ export class ValidationError extends Error {
     this.name = "ValidationError";
   }
 }
-
-// Ids sort by creation order even within one millisecond, so "oldest first" holds.
-const ulid = monotonicFactory();
 
 const now = () => new Date().toISOString();
 
@@ -317,6 +317,7 @@ export class Satchel {
     if (input.replyTo) record.replyTo = input.replyTo;
     if (input.threadId) record.threadId = input.threadId;
 
+    const idempotencyKey = opts.idempotencyKey ?? ulid();
     const { record: stored, replayed } = await this.storage.put(record, 0, {
       at,
       action: "create",
@@ -324,10 +325,14 @@ export class Satchel {
       recordType: "message",
       agent: opts.agent,
       version: 1,
-      idempotencyKey: opts.idempotencyKey ?? ulid(),
+      idempotencyKey,
       record,
     });
-    return { status: replayed ? "replayed" : "written", record: stored as MessageRecord };
+    if (!replayed) return { status: "written", record: stored as MessageRecord };
+    // A retry: answer with the message the first attempt stored, not a new id.
+    const first = (await this.storage.readLog()).find((e) => e.idempotencyKey === idempotencyKey && e.action === "create");
+    const original = first && (await this.storage.get(first.recordId));
+    return { status: "replayed", record: (original?.type === "message" ? original : stored) as MessageRecord };
   }
 
   /**
@@ -681,7 +686,7 @@ export class Satchel {
 }
 
 /** Whether a message is for this agent: by name, by its member, or to everyone. */
-const addressedTo = (m: MessageRecord, agent: string) =>
+export const addressedTo = (m: MessageRecord, agent: string) =>
   m.to === agent ||
   m.to === ALL_AGENTS ||
   m.to === ALL_MEMBERS ||

@@ -66,7 +66,7 @@ describe("MCP server", () => {
     const client = await connect("grok");
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
-      "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_send_message", "satchel_spaces", "satchel_write",
+      "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_send_message", "satchel_spaces", "satchel_wake_setup", "satchel_write",
     ]);
   });
 
