@@ -73,6 +73,12 @@ export interface RecordInput {
   kind?: MemoryKind;
   decided?: string[];
   open?: string[];
+  /** Threads only: append items to decided without replacing the whole list. */
+  addDecided?: string[];
+  /** Threads only: append items to open without replacing the whole list. */
+  addOpen?: string[];
+  /** Threads only: remove matching items from open. */
+  removeOpen?: string[];
   next?: string;
   /** Threads in a shared space: a memberId or member name who owns the next step. */
   assignee?: string;
@@ -117,10 +123,20 @@ const now = () => new Date().toISOString();
  * and conflicts. It works the same over any StorageAdapter.
  */
 export class Satchel {
+  private readonly clock: () => string;
+  private readonly ceiling?: { read: RecordType[]; write: RecordType[] };
+
   constructor(
     readonly storage: StorageAdapter,
-    private readonly clock: () => string = now,
-  ) {}
+    clockOrOpts: (() => string) | { clock?: () => string; ceiling?: { read: RecordType[]; write: RecordType[] } } = now,
+  ) {
+    if (typeof clockOrOpts === "function") {
+      this.clock = clockOrOpts;
+    } else {
+      this.clock = clockOrOpts.clock ?? now;
+      this.ceiling = clockOrOpts.ceiling;
+    }
+  }
 
   /** Prepare storage and write a manifest if there is none. */
   async init(): Promise<Manifest> {
@@ -423,6 +439,7 @@ export class Satchel {
           done = true;
         } catch (err) {
           if (!(err instanceof VersionConflictError)) throw err;
+          (this.storage as { invalidateCache?: () => void }).invalidateCache?.();
         }
       }
       if (!done) skipped.push({ id, reason: "busy; try again" });
@@ -655,11 +672,25 @@ export class Satchel {
       }
       case "thread": {
         const prev = existing?.type === "thread" ? existing : undefined;
+        let decided = [...pick(input.decided, prev?.decided ?? [])];
+        for (const item of input.addDecided ?? []) {
+          const t = item.trim();
+          if (t && !decided.includes(t)) decided.push(t);
+        }
+        let open = [...pick(input.open, prev?.open ?? [])];
+        if (input.removeOpen?.length) {
+          const drop = new Set(input.removeOpen.map((s) => s.trim().toLowerCase()));
+          open = open.filter((item) => !drop.has(item.trim().toLowerCase()));
+        }
+        for (const item of input.addOpen ?? []) {
+          const t = item.trim();
+          if (t && !open.includes(t)) open.push(t);
+        }
         const thread: ContextRecord = {
           ...base,
           type: "thread",
-          decided: pick(input.decided, prev?.decided ?? []),
-          open: pick(input.open, prev?.open ?? []),
+          decided,
+          open,
           next: pick(input.next, prev?.next ?? ""),
         };
         const assignee = pick(input.assignee, prev?.assignee);
@@ -689,13 +720,16 @@ export class Satchel {
     const member = manifest.members?.find((m) => m.memberId === memberOf(agent));
     if (!member) return undefined;
     const allowed = ROLE_GRANTS[member.role];
-    // Without a narrower grant, each of a member's agents gets what their role allows.
+    // Without a narrower grant, each of a member's agents gets what their role allows,
+    // capped by the agent's private grant ceiling so a read-only agent cannot escalate.
     const grant = explicit ?? { agent, ...allowed };
-    return {
-      agent,
-      read: grant.read.filter((t) => allowed.read.includes(t)),
-      write: grant.write.filter((t) => allowed.write.includes(t)),
-    };
+    let read = grant.read.filter((t) => allowed.read.includes(t));
+    let write = grant.write.filter((t) => allowed.write.includes(t));
+    if (this.ceiling) {
+      read = read.filter((t) => this.ceiling!.read.includes(t));
+      write = write.filter((t) => this.ceiling!.write.includes(t));
+    }
+    return { agent, read, write };
   }
 
   private async requireManifest(): Promise<Manifest> {

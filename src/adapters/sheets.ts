@@ -275,6 +275,12 @@ export class SheetsAdapter implements StorageAdapter {
     if (changes.length) await this.commit(changes);
   }
 
+  /** Drop the request cache so the next call re-reads the sheet (used on conflict retries). */
+  invalidateCache(): void {
+    this.tabs = undefined;
+    this.log = undefined;
+  }
+
   /** Without the request cache, every call starts from a fresh read. */
   private begin(): void {
     if (!this.opts.cache) {

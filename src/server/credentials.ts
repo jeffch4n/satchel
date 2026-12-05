@@ -21,6 +21,9 @@ export interface AgentCredential {
   kid?: string;
 }
 
+/** A single 32-byte key or a key ring (primary first, previous keys for rotation). */
+export type KeyRing = Buffer | Buffer[];
+
 const PREFIX = "sat1_";
 
 export class InvalidCredentialError extends Error {
@@ -43,25 +46,60 @@ export function parseKey(secret: string | undefined): Buffer {
   throw new Error("SATCHEL_SECRET must be 32 bytes in base64, or a random passphrase of at least 32 characters");
 }
 
-/** Seal any JSON value with AES-256-GCM under `prefix`. Output is URL-safe. */
-export function sealJson(value: unknown, key: Buffer, prefix: string): string {
+/**
+ * Parse a key ring for zero-downtime key rotation: primary SATCHEL_SECRET plus
+ * optional comma-separated SATCHEL_SECRET_PREVIOUS fallback keys.
+ */
+export function parseKeys(primary: string | undefined, previous?: string | undefined): Buffer[] {
+  const keys = [parseKey(primary)];
+  if (previous) {
+    for (const part of previous.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) keys.push(parseKey(trimmed));
+    }
+  }
+  return keys;
+}
+
+const asKeys = (k: KeyRing): Buffer[] => (Array.isArray(k) ? k : [k]);
+
+/** Seal any JSON value with AES-256-GCM under `prefix` (bound via AAD). Output is URL-safe. */
+export function sealJson(value: unknown, key: KeyRing, prefix: string): string {
+  const primary = asKeys(key)[0];
   const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const cipher = createCipheriv("aes-256-gcm", primary, iv);
+  cipher.setAAD(Buffer.from(prefix, "utf8"));
   const body = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
   return prefix + Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64url");
 }
 
-/** Open a value sealed by sealJson; null if the prefix, key or contents are wrong. */
-export function openJson<T>(token: string, key: Buffer, prefix: string): T | null {
+function tryDecrypt<T>(raw: Buffer, key: Buffer, aad?: Buffer): T | null {
   try {
-    if (!token.startsWith(prefix)) return null;
-    const raw = Buffer.from(token.slice(prefix.length), "base64url");
     const decipher = createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
+    if (aad) decipher.setAAD(aad);
     decipher.setAuthTag(raw.subarray(12, 28));
     return JSON.parse(Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString("utf8")) as T;
   } catch {
     return null;
   }
+}
+
+/**
+ * Open a value sealed by sealJson; tries every key in the ring, with AAD first
+ * and a legacy no-AAD fallback so tokens sealed before AAD continue working.
+ */
+export function openJson<T>(token: string, key: KeyRing, prefix: string): T | null {
+  if (!token.startsWith(prefix)) return null;
+  const raw = Buffer.from(token.slice(prefix.length), "base64url");
+  if (raw.length < 29) return null;
+  const aad = Buffer.from(prefix, "utf8");
+  for (const k of asKeys(key)) {
+    const withAad = tryDecrypt<T>(raw, k, aad);
+    if (withAad !== null) return withAad;
+    const legacy = tryDecrypt<T>(raw, k);
+    if (legacy !== null) return legacy;
+  }
+  return null;
 }
 
 const TARGET_PREFIX = "spc1_";
@@ -71,20 +109,20 @@ const TARGET_PREFIX = "spc1_";
  * private manifest. Only the server key can open it, so the token or
  * database password isn't readable in the user's sheet.
  */
-export function sealTarget(target: StorageTarget, key: Buffer): string {
+export function sealTarget(target: StorageTarget, key: KeyRing): string {
   return sealJson(target, key, TARGET_PREFIX);
 }
 
-export function openTarget(sealed: string, key: Buffer): StorageTarget | null {
+export function openTarget(sealed: string, key: KeyRing): StorageTarget | null {
   return openJson<StorageTarget>(sealed, key, TARGET_PREFIX);
 }
 
 /** Seal a credential with AES-256-GCM. Output is URL-safe. */
-export function sealCredential(cred: AgentCredential, key: Buffer): string {
+export function sealCredential(cred: AgentCredential, key: KeyRing): string {
   return sealJson(cred, key, PREFIX);
 }
 
-export function openCredential(token: string, key: Buffer): AgentCredential {
+export function openCredential(token: string, key: KeyRing): AgentCredential {
   const cred = openJson<AgentCredential>(token, key, PREFIX);
   if (!cred || cred.v !== 1 || !cred.agent || !cred.storage) throw new InvalidCredentialError();
   return cred;
@@ -95,9 +133,14 @@ export function openCredential(token: string, key: Buffer): AgentCredential {
  * does: the agent was disconnected, or its key was replaced.
  */
 export function credentialProblem(cred: AgentCredential, manifest: Manifest | null): string | null {
-  // Shared-space manifests carry member grants; only a private Satchel lists agents by name.
-  if (!manifest || manifest.space?.kind === "shared") return null;
+  if (!manifest) return null;
   const grant = manifest.grants.find((g) => g.agent === cred.agent);
+  if (manifest.space?.kind === "shared") {
+    if (grant?.tokenId && grant.tokenId !== cred.kid) {
+      return `This key for "${cred.agent}" was replaced. Copy the new one from your Satchel page.`;
+    }
+    return null;
+  }
   if (!grant) return `"${cred.agent}" was disconnected from this Satchel. Reconnect it from your Satchel page.`;
   if (grant.tokenId && grant.tokenId !== cred.kid) {
     return `This key for "${cred.agent}" was replaced. Copy the new one from your Satchel page.`;

@@ -34,7 +34,12 @@ export class PostgresAdapter implements StorageAdapter {
     this.ownsPool = typeof options.connection === "string";
     this.pool =
       typeof options.connection === "string"
-        ? new pg.Pool({ connectionString: options.connection })
+        ? new pg.Pool({
+            connectionString: options.connection,
+            max: 2,
+            connectionTimeoutMillis: 5_000,
+            idleTimeoutMillis: 10_000,
+          })
         : options.connection;
   }
 
@@ -169,13 +174,16 @@ export class PostgresAdapter implements StorageAdapter {
     onDuplicateKey?: () => Promise<T>,
   ): Promise<T> {
     const c = await this.pool.connect();
+    let destroy = false;
     try {
       await c.query("BEGIN");
       const result = await fn(c);
       await c.query("COMMIT");
       return result;
     } catch (err) {
-      await c.query("ROLLBACK");
+      await c.query("ROLLBACK").catch(() => {
+        destroy = true;
+      });
       // Two retries of the same write raced: the other one won, so this is a replay.
       if (
         onDuplicateKey &&
@@ -187,7 +195,7 @@ export class PostgresAdapter implements StorageAdapter {
       }
       throw err;
     } finally {
-      c.release();
+      c.release(destroy);
     }
   }
 
