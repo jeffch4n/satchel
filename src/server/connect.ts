@@ -663,7 +663,7 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
       let handoff: string | undefined;
       if (guide.method === "paste") {
         const [records, messages] = await Promise.all([satchel.list(grant.agent), satchel.inbox(grant.agent).catch(() => [])]);
-        handoff = `Here's my context from Satchel, the shared memory I use across my AI assistants. Use it in this conversation, and don't ask me again for what it already answers.\n\n${handoffText(records, { messages })}`;
+        handoff = `Here's my context from Satchel, the shared memory I use across my AI assistants. This is a short profile (who I am, how I like to talk, and what I'm in the middle of), not everything stored. Use it in this conversation, and don't ask me again for what it already answers.\n\n${handoffText(records, { messages })}`;
       }
       const open = added.has(grant.agent) || show === grant.agent;
       const a = esc(grant.agent);

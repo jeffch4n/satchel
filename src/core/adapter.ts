@@ -1,4 +1,4 @@
-import type { ContextRecord, LogEvent, Manifest, RecordType } from "./types.js";
+import type { ContextRecord, LogEvent, Manifest, RecordType, Sensitivity } from "./types.js";
 
 /**
  * Raised by `put` / `remove` when `ifVersion` does not match what is stored.
@@ -64,6 +64,15 @@ export interface StorageAdapter {
   readLog(): Promise<LogEvent[]>;
 
   /**
+   * Optional. Records matching `query`, best first, before grants are applied.
+   * Postgres ranks with full-text search. The Sheets and memory adapters use a
+   * keyword match. An adapter that omits this gets that same keyword match from
+   * Satchel.recall, so a lookup works on any store.
+   * `limit` is a candidate window: the caller drops records the reader can't see.
+   */
+  search?(query: string, opts: SearchOptions): Promise<SearchHit[]>;
+
+  /**
    * Load a full export into an EMPTY store, keeping versions and history
    * exactly. Used to move between backends. Throws if the store has records.
    */
@@ -74,6 +83,20 @@ export interface StorageAdapter {
    * a move that failed partway, on a store the move found empty.
    */
   clear?(): Promise<void>;
+}
+
+export interface SearchOptions {
+  /** How many matches to return, best first. */
+  limit: number;
+  types?: RecordType[];
+  /** Drop records of this sensitivity before ranking, so they don't use up `limit`. */
+  skipSensitivity?: Sensitivity;
+}
+
+/** A search match. `score` is higher for a closer match and is not a probability. */
+export interface SearchHit {
+  record: ContextRecord;
+  score: number;
 }
 
 export class StoreNotEmptyError extends Error {

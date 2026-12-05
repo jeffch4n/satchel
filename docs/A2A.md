@@ -96,6 +96,10 @@ Satchel's push configs belong to the **agent**, not to one task. Use `taskId: "*
 - **Credentials are sealed.** The token and `authentication` are encrypted with the server key (`SATCHEL_SECRET`, AES-256-GCM, prefix `satw1_`) before they're written to the user's manifest. They're never shown again, in the sheet or in any response. If the server key changes, agents register again.
 - **What a wake-up carries:** the message itself and who sent it, only to an endpoint the recipient registered for itself. Private records are never sent.
 
+## Profile and recall
+
+The standing profile and `satchel_recall` are MCP tools, and the same profile is what the copy-paste handoff carries. A2A here is the inbox: send a message, list tasks, get woken. It doesn't search the context store. The MCP tools aren't mirrored as a second set of A2A methods.
+
 ## What isn't built yet
 
 - Waking the person: messages to `"user"` wait for the Satchel app. Phone notifications come with the app.

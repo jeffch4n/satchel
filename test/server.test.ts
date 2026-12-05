@@ -78,7 +78,7 @@ describe("MCP server", () => {
     const client = await connect("grok");
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
-      "satchel_capture", "satchel_conflicts", "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_send_message", "satchel_spaces", "satchel_wake_setup", "satchel_write",
+      "satchel_capture", "satchel_conflicts", "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_recall", "satchel_send_message", "satchel_spaces", "satchel_wake_setup", "satchel_write",
     ]);
   });
 
@@ -126,6 +126,7 @@ describe("MCP server", () => {
     expect(handoff).toContain("- Max $250/night");
     expect(handoff).toContain("Next step: Compare the two hotels");
     expect(handoff).toContain("- Vegetarian");
+    expect(handoff).toContain("standing profile");
     expect(handoff).not.toContain("Passport");
     const listed = JSON.parse(text(await client.callTool({ name: "satchel_list", arguments: {} })));
     expect(listed.map((r: { title: string }) => r.title).sort()).toEqual(["Japan trip", "Vegetarian"]);
@@ -329,6 +330,27 @@ describe("MCP server", () => {
     const sealed = sealCredential(cred, key);
     expect(sealed).not.toContain("secret");
     expect(openCredential(sealed, key)).toEqual(cred);
+  });
+});
+
+describe("recall", () => {
+  it("returns granted keyword matches and never private records", async () => {
+    const { connect, text, owner } = await setup();
+    await owner.write({ type: "memory", title: "Lisbon tram schedule", body: "Buy a viva viagem card" }, { agent: USER });
+    await owner.write({ type: "preference", title: "Window seat", body: "Always a window seat on flights" }, { agent: USER });
+    await owner.write({ type: "memory", title: "Trip notes", body: "Sat by the window once" }, { agent: USER });
+    const client = await connect("grok");
+
+    const seats = JSON.parse(text(await client.callTool({ name: "satchel_recall", arguments: { query: "window seat" } })));
+    expect(seats.results.map((hit: { record: { title: string } }) => hit.record.title)).toEqual(["Window seat"]);
+    expect(seats.results[0].score).toBe(1);
+    expect(text(await client.callTool({ name: "satchel_recall", arguments: { query: "passport" } }))).not.toContain("Passport");
+    // grok can read preferences and threads, not memories.
+    expect(JSON.parse(text(await client.callTool({ name: "satchel_recall", arguments: { query: "tram" } }))).results).toEqual([]);
+    expect((await owner.recall(USER, "tram")).map((hit) => hit.record.title)).toEqual(["Lisbon tram schedule"]);
+
+    const blank = await client.callTool({ name: "satchel_recall", arguments: { query: "   " } });
+    expect(blank.isError).toBe(true);
   });
 });
 

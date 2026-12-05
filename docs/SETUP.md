@@ -9,7 +9,7 @@ Satchel is a stateless MCP + A2A bridge. Your context lives in **your own storag
 1. In Claude, Cursor, or ChatGPT, add a remote MCP server named **Satchel** with the URL `https://<your host>/api/mcp` and no key.
 2. When the browser opens, choose **Continue with Google**. Satchel creates a spreadsheet in your Google Drive (using the narrow `drive.file` scope — it cannot see any other files in your Drive) and connects that assistant. It shows up on `/api/connect/manage` under the name the app registered with.
 3. For an assistant that asks for a key, or for **Dots** (no MCP yet), open `/api/connect`, pick it, and copy the `sat1_…` key from its card. Pasted keys keep working alongside sign-in.
-4. Use the **Test your first sync** prompt on `/api/connect/manage` to confirm your assistant is connected.
+4. Use the **Test your first sync** prompt on `/api/connect/manage` to confirm your assistant is connected. The handoff an assistant sees first is a short profile (who you are, timezone, tone, a few preferences, and the active thread), not the whole store. Lookups use `satchel_recall`.
 
 ### Shared spaces
 - Open `/api/connect/space` (or click **Create a shared space** from `/api/connect/manage`) to create a separate store for home, a trip, or a project.

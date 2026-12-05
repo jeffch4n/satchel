@@ -100,6 +100,7 @@ describe("shared spaces", () => {
     expect(handoff).not.toContain("passport");
     expect(handoff).not.toContain("pottery");
     expect(JSON.stringify((await alexMuse("satchel_list")).json())).not.toContain("pottery");
+    expect(JSON.stringify((await alexMuse("satchel_recall", { query: "pottery passport" })).json())).not.toContain("pottery");
 
     // Read state counts per person in a space: once any of Alex's assistants
     // has read it, everyone it was for has, so it is deleted.
@@ -235,16 +236,44 @@ describe("shared spaces", () => {
     await home.write({ type: "preference", title: "No peanuts in the house" }, { agent: USER });
     const alexMuse = await connect("alex", "muse");
     expect((await alexMuse("satchel_list", { space: "Home" })).json().map((r: { title: string }) => r.title)).toEqual(["No peanuts in the house"]);
+    expect((await alexMuse("satchel_recall", { query: "peanuts", space: "Home" })).json().results[0].record.title).toBe("No peanuts in the house");
 
     const alexId = (await alex.manifest()).owner!.memberId;
     await home.removeMember(alexId);
     expect((await alexMuse("satchel_list", { space: "Home" })).json()).toEqual([]);
+    expect((await alexMuse("satchel_recall", { query: "peanuts", space: "Home" })).json().results).toEqual([]);
     expect((await alexMuse("satchel_write", { space: "Home", type: "preference", title: "x" })).isError).toBe(true);
 
     await expect(home.removeMember((await home.manifest()).members![0].memberId)).rejects.toBeInstanceOf(ValidationError);
     await leaveSpace({ priv: alex, spaceId: link.id, key });
     expect((await alex.manifest()).spaces).toEqual([]);
     expect((await alexMuse("satchel_spaces")).json()).toHaveLength(1);
+  });
+
+  it("recalls inside the named space and never another person's private context", async () => {
+    const { connect, jeff, home } = await household();
+    await jeff.write({ type: "memory", title: "Lisbon tram schedule", body: "Buy a viva viagem card" }, { agent: USER });
+    await home.write({ type: "preference", title: "School pickup is at 4" }, { agent: USER });
+    const jeffMuse = await connect("jeff", "muse");
+    const alexMuse = await connect("alex", "muse");
+    const homeId = (await home.manifest()).space!.id;
+
+    const tram = (await jeffMuse("satchel_recall", { query: "tram card" })).json();
+    expect(tram.results.map((r: { record: { title: string; space?: string } }) => [r.record.title, r.record.space])).toEqual([
+      ["Lisbon tram schedule", "private"],
+    ]);
+    expect((await jeffMuse("satchel_recall", { query: "tram", space: "Home" })).json().results).toEqual([]);
+
+    const pickup = (await jeffMuse("satchel_recall", { query: "school pickup", space: "Home" })).json();
+    expect(pickup.results.map((r: { record: { title: string; space: string } }) => [r.record.title, r.record.space])).toEqual([
+      ["School pickup is at 4", homeId],
+    ]);
+
+    const alex = JSON.stringify((await alexMuse("satchel_recall", { query: "pottery passport tram" })).json());
+    expect(alex).not.toContain("pottery");
+    expect(alex).not.toContain("passport");
+    expect(alex).not.toContain("tram");
+    expect((await alexMuse("satchel_recall", { query: "school pickup" })).json().results[0].record.title).toBe("School pickup is at 4");
   });
 
   it("reports a space it can't open without failing the rest", async () => {

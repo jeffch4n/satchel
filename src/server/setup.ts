@@ -99,7 +99,7 @@ export const GUIDES: AgentGuide[] = [
       <p>Dots can't add MCP servers yet, so you carry context to it by copy-paste. It takes a few seconds per conversation.</p>
       <ol class="steps">
         <li><strong>Give Dots your context.</strong> Copy this and paste it into Dots at the start of a conversation. It's built fresh each time you open this page.
-          ${field("Handoff for Dots", ctx.handoff ?? "No shared context yet.", { multiline: true })}</li>
+          ${field("Handoff for Dots", ctx.handoff ?? "No shared context yet.", { multiline: true, note: "A short profile, not everything in your Satchel." })}</li>
         <li><strong>Ask Dots for a note at the end.</strong>
           ${field("Say this to Dots", "Before we finish, give me a short \"Satchel note\": anything I decided or told you that my other assistants should know.")}</li>
         <li><strong>Save that note to Satchel.</strong> Paste it here. Satchel turns clear statements into suggestions you can confirm, and your other assistants will see them.

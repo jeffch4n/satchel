@@ -1,7 +1,9 @@
 import { monotonicFactory } from "ulid";
 import { VersionConflictError, type StorageAdapter } from "./adapter.js";
+import { keywordSearch, normalizeScores, type RecallHit } from "./recall.js";
 import {
   FORMAT_VERSION,
+  RECORD_TYPES,
   type AgentGrant,
   type ContextRecord,
   type LogEvent,
@@ -46,6 +48,12 @@ export const memberOf = (agent: string): string | undefined =>
 /** How many records one decided item may cite. */
 export const MAX_CITATIONS = 8;
 const SOURCE_ID = /^[A-Za-z0-9_-]{1,80}$/;
+
+/** satchel_recall defaults, and the most one call will return. */
+export const RECALL_DEFAULT_LIMIT = 8;
+export const RECALL_MAX_LIMIT = 25;
+/** Extra matches fetched so grant and inbox filtering still fills `limit`. */
+const RECALL_WINDOW = 50;
 
 export const MESSAGE_DEFAULT_DAYS = 30;
 export const MESSAGE_MAX_DAYS = 90;
@@ -196,6 +204,50 @@ export class Satchel {
     if (!grant) return [];
     const visible = this.visibleRecords(agent, records, grant);
     return this.redactCitations(agent, visible, grant, type);
+  }
+
+  /**
+   * Records most relevant to `query`, best match first. Not the whole store:
+   * the handoff carries the standing profile, and this is the lookup.
+   * Postgres ranks with full-text search; every other adapter uses a keyword
+   * match. The reader sees only granted types, never private records, and
+   * only messages addressed to them that haven't expired — the same rules as list().
+   */
+  async recall(
+    agent: string,
+    query: string,
+    opts: { limit?: number; types?: RecordType[] } = {},
+  ): Promise<RecallHit[]> {
+    const q = query.trim();
+    if (!q) throw new ValidationError("Say what to look up");
+    if (q.length > 500) throw new ValidationError("Keep the lookup under 500 characters");
+    const requested = typeof opts.limit === "number" && Number.isFinite(opts.limit) ? opts.limit : RECALL_DEFAULT_LIMIT;
+    const limit = Math.min(Math.max(Math.floor(requested), 1), RECALL_MAX_LIMIT);
+
+    let types = opts.types?.length ? [...opts.types] : undefined;
+    let skipSensitivity: Sensitivity | undefined;
+    if (agent !== USER) {
+      const grant = await this.grantFor(agent);
+      if (!grant) return [];
+      types = (types ?? [...RECORD_TYPES]).filter((t) => grant.read.includes(t));
+      if (!types.length) return [];
+      skipSensitivity = "private";
+    }
+
+    const window = Math.min(Math.max(limit * 5, limit), RECALL_WINDOW);
+    const searchOpts = { limit: window, types, skipSensitivity };
+    const hits = this.storage.search
+      ? await this.storage.search(q, searchOpts)
+      : keywordSearch(await this.storage.list(), q, searchOpts);
+    const at = this.clock();
+    const visible = hits.filter((hit) => {
+      const record = hit.record;
+      if (types && !types.includes(record.type)) return false;
+      if (skipSensitivity && record.sensitivity === skipSensitivity) return false;
+      if (record.type === "message" && agent !== USER && (!canSee(record, agent) || expired(record, at))) return false;
+      return hit.score > 0;
+    });
+    return normalizeScores(visible.slice(0, limit));
   }
 
   async get(agent: string, id: string): Promise<ContextRecord | null> {

@@ -4,8 +4,11 @@ import {
   StoreNotEmptyError,
   VersionConflictError,
   type PutResult,
+  type SearchHit,
+  type SearchOptions,
   type StorageAdapter,
 } from "../core/adapter.js";
+import { keywordSearch } from "../core/recall.js";
 import {
   RECORD_TYPES,
   type ContextRecord,
@@ -257,6 +260,14 @@ export class SheetsAdapter implements StorageAdapter {
       }
     }
     return out.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  /**
+   * Keyword match over the rows already read. Sheets has no full-text index;
+   * one read of the record tabs is the same cost as list().
+   */
+  async search(query: string, opts: SearchOptions): Promise<SearchHit[]> {
+    return keywordSearch(await this.list(), query, opts);
   }
 
   async get(id: string): Promise<ContextRecord | null> {
