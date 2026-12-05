@@ -4,10 +4,10 @@ import type { StorageAdapter } from "../core/adapter.js";
 import { AccessDeniedError, Satchel, USER, ValidationError } from "../core/satchel.js";
 import { GoogleSheetsClient, SheetsAdapter } from "../adapters/sheets.js";
 import { handoffText } from "../core/handoff.js";
-import type { AgentGrant } from "../core/types.js";
-import { openJson, parseKey, sealCredential, sealJson } from "./credentials.js";
-import { createSpace, joinSpace } from "./spaces.js";
-import { agentId, agentName, agentPicker, esc, guideFor, listNames, page } from "./setup.js";
+import type { AgentGrant, ThreadRecord } from "../core/types.js";
+import { openJson, openTarget, parseKeys, sealCredential, sealJson, type KeyRing } from "./credentials.js";
+import { createSpace, joinSpace, leaveSpace } from "./spaces.js";
+import { agentId, agentName, agentPicker, esc, field, guideFor, listNames, page } from "./setup.js";
 
 /**
  * Browser flows for beginners, all on Google Sheets:
@@ -55,7 +55,7 @@ export interface GoogleSession {
 }
 
 export interface ConnectDeps {
-  key: Buffer;
+  key: KeyRing;
   /** Public base URL, e.g. https://satchel.vercel.app. Must match the Google redirect URI. */
   baseUrl: string;
   googleAuthUrl(state: string, redirectUri: string): string;
@@ -106,7 +106,7 @@ export function connectDepsFromEnv(env: Record<string, string | undefined> = pro
     };
   };
   return {
-    key: parseKey(env.SATCHEL_SECRET),
+    key: parseKeys(env.SATCHEL_SECRET, env.SATCHEL_SECRET_PREVIOUS),
     baseUrl,
     googleAuthUrl: (state, redirectUri) =>
       client(redirectUri).generateAuthUrl({ access_type: "offline", prompt: "consent", scope: [SCOPE], state }),
@@ -225,15 +225,33 @@ function startSignIn(url: URL, deps: ConnectDeps, redirectUri: string): Response
   if (action === "create-space") {
     const spaceName = clean(url.searchParams.get("space"));
     const yourName = clean(url.searchParams.get("name"));
-    const invite = (url.searchParams.get("invite") ?? "").split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter(Boolean);
-    if (!spaceName || !yourName) return html(`<h1>Missing details</h1><p>Name the space and yourself. <a href="/api/connect/space">Back</a></p>`, 400);
+    const inviteRaw = url.searchParams.get("invite") ?? "";
+    const invite = inviteRaw.split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter(Boolean);
+    if (!spaceName || !yourName) {
+      return spaceForm({ space: spaceName, name: yourName, invite: inviteRaw, error: "Name the space and yourself." }, 400);
+    }
     const bad = invite.filter((e) => !EMAIL.test(e));
-    if (bad.length || invite.length > 10) return html(`<h1>Check the email addresses</h1><p>Up to 10, separated by commas. <a href="/api/connect/space">Back</a></p>`, 400);
+    if (bad.length || invite.length > 10) {
+      return spaceForm(
+        { space: spaceName, name: yourName, invite: inviteRaw, error: "Check the email addresses (up to 10, separated by commas)." },
+        400,
+      );
+    }
     state = { nonce, exp, action, spaceName, yourName, invite: [...new Set(invite)] };
   } else if (action === "join") {
-    const spaceId = url.searchParams.get("space") ?? "";
+    const rawSpace = (url.searchParams.get("space") ?? "").trim();
+    const extracted = (() => {
+      try {
+        return new URL(rawSpace).searchParams.get("space") ?? rawSpace;
+      } catch {
+        return rawSpace;
+      }
+    })();
+    const spaceId = extracted;
     const yourName = clean(url.searchParams.get("name"));
-    if (!SHEET_ID.test(spaceId) || !yourName) return html(`<h1>This invite link is incomplete</h1><p>Ask for the link again.</p>`, 400);
+    if (!SHEET_ID.test(spaceId) || !yourName) {
+      return html(`<h1>This invite link is incomplete</h1><p>Paste the full invite link from the person who invited you, or ask them to send it again.</p><p><a href="/api/connect/join">Try again</a></p>`, 400);
+    }
     if (!deps.picker) return html(`<h1>Joining isn't set up on this server</h1><p>Set GOOGLE_API_KEY and GOOGLE_APP_ID.</p>`, 500);
     state = { nonce, exp, action, spaceId, yourName };
   } else if (action === "manage") {
@@ -290,7 +308,7 @@ async function callback(req: Request, url: URL, deps: ConnectDeps, redirectUri: 
       yourName: state.yourName,
       space: { adapter: google.openSheet(sheetId), target: { kind: "google-sheets", spreadsheetId: sheetId, refreshToken: google.refreshToken } },
     });
-    const joinUrl = `${deps.baseUrl}/api/connect/join?space=${encodeURIComponent(sheetId)}`;
+    const joinUrl = `${deps.baseUrl}/api/connect/join?space=${encodeURIComponent(sheetId)}&title=${encodeURIComponent(state.spaceName)}&from=${encodeURIComponent(state.yourName)}`;
     const failed: string[] = [];
     for (const email of state.invite) {
       const message = `${state.yourName} invited you to "${state.spaceName}", a Satchel shared space where your AI assistants can work together. To join, open ${joinUrl}`;
@@ -300,9 +318,9 @@ async function callback(req: Request, url: URL, deps: ConnectDeps, redirectUri: 
     return html(
       `<h1>${esc(link.name)} is ready</h1>
        <p>It lives in <a href="https://docs.google.com/spreadsheets/d/${esc(sheetId)}" target="_blank" rel="noopener">a sheet in your Drive</a>. Your assistants can use it now: ask one to leave a message there.</p>
-       ${invited.length ? `<p>Google emailed an invite to ${invited.map(esc).join(", ")}.</p>` : ""}
-       ${failed.length ? `<p class="warn">Couldn't share with ${failed.map(esc).join(", ")}. Share the sheet with them in Google Drive, then send them the link below.</p>` : ""}
-       <label class="label">Join link (send it to anyone you shared the sheet with)</label><code>${esc(joinUrl)}</code>
+       ${invited.length ? `<div class="callout ok"><p>Google emailed an invite to ${invited.map(esc).join(", ")}.</p></div>` : ""}
+       ${failed.length ? `<div class="callout warn"><p>Couldn't share with ${failed.map(esc).join(", ")}. Share the sheet with them in Google Drive, then send them the link below.</p></div>` : ""}
+       ${field("Join link (send it to anyone you shared the sheet with)", joinUrl)}
        ${connectors}
        <p><a href="/api/connect/manage">Back to your Satchel</a></p>`,
       200,
@@ -325,7 +343,12 @@ async function finishJoin(req: Request, deps: ConnectDeps): Promise<Response> {
   if (!ticket || ticket.exp < Date.now()) return html(`<h1>This page expired</h1><p>Open the invite link again.</p>`, 400);
   const picked = String(form.get("fileId") ?? "");
   if (picked !== ticket.spaceId) {
-    return html(`<h1>That's a different sheet</h1><p>Pick the sheet you were invited to. Open the invite link again to retry.</p>`, 400);
+    return html(
+      `<h1>That's a different sheet</h1>
+       <p>Pick the shared sheet you were invited to (named <em>Satchel: …</em>).</p>
+       <p><a href="/api/connect/join?space=${encodeURIComponent(ticket.spaceId)}&name=${encodeURIComponent(ticket.yourName)}">Try picking again</a></p>`,
+      400,
+    );
   }
   const google = await deps.googleFromRefresh(ticket.refreshToken);
   const priv = new Satchel(google.openSheet(ticket.privateSheetId));
@@ -427,16 +450,49 @@ const ACCESS_LABEL: Record<string, string> = { preference: "preferences", memory
 const accessText = (g: AgentGrant) =>
   `Can read ${listNames(g.read.map((t) => ACCESS_LABEL[t] ?? t)) || "nothing"}; can save ${listNames(g.write.map((t) => ACCESS_LABEL[t] ?? t)) || "nothing"}.`;
 
+function relativeTime(iso: string): string {
+  const diffS = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+  if (diffS < 60) return "just now";
+  if (diffS < 3600) return `${Math.floor(diffS / 60)}m ago`;
+  if (diffS < 86400) return `${Math.floor(diffS / 3600)}h ago`;
+  return `${Math.floor(diffS / 86400)}d ago`;
+}
+
 async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Response> {
   const session = readSession(req, deps);
   if (!session) return signedOut();
-  const google = await deps.googleFromRefresh(session.refreshToken);
+  let google: GoogleSession;
+  try {
+    google = await deps.googleFromRefresh(session.refreshToken);
+  } catch {
+    return html(
+      `<h1>Your Google session expired</h1>
+       <p class="lede">Sign in again to manage your assistants and spaces.</p>
+       <div class="primary-row"><a href="/api/connect?action=manage"><button type="button">Sign in with Google</button></a></div>`,
+      200,
+      [clearSession],
+    );
+  }
   const satchel = new Satchel(google.openSheet(session.spreadsheetId));
-  const manifest = await satchel.manifest();
+  const [manifest, allRecords, log, openConflicts] = await Promise.all([
+    satchel.manifest(),
+    satchel.list(USER).catch(() => []),
+    satchel.storage.readLog().catch(() => []),
+    satchel.conflicts().catch(() => []),
+  ]);
   const added = new Set((url.searchParams.get("added") ?? "").split(",").filter(Boolean));
   const show = url.searchParams.get("show") ?? "";
   const notice = clean(url.searchParams.get("notice"), 200);
+  const okMsg = clean(url.searchParams.get("ok"), 200);
   const endpoint = `${deps.baseUrl}/api/mcp`;
+
+  // Compute last-seen timestamp per agent from the append-only log.
+  const lastSeen = new Map<string, string>();
+  for (const e of log) {
+    if (e.agent && e.agent !== USER && (!lastSeen.has(e.agent) || e.at > lastSeen.get(e.agent)!)) {
+      lastSeen.set(e.agent, e.at);
+    }
+  }
 
   const cards = await Promise.all(
     manifest.grants.map(async (grant) => {
@@ -449,17 +505,22 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
       }
       const open = added.has(grant.agent) || show === grant.agent;
       const a = esc(grant.agent);
+      const seen = lastSeen.get(grant.agent);
+      const seenBadge = seen ? `<span class="badge ok">Active ${esc(relativeTime(seen))}</span>` : "";
       return `<details class="agent" id="agent-${a}"${open ? " open" : ""}>
-        <summary><h3>${esc(guide.name)}<span class="badge${added.has(grant.agent) ? " new" : ""}">${added.has(grant.agent) ? "New" : guide.method === "paste" ? "Copy-paste" : "MCP"}</span></h3></summary>
+        <summary><h3>${esc(guide.name)}<span class="badge${added.has(grant.agent) ? " new" : ""}">${added.has(grant.agent) ? "New" : guide.method === "paste" ? "Copy-paste" : "MCP"}</span>${seenBadge}</h3></summary>
         <div class="body">
           ${guide.steps({ endpoint, key, urlOnly: `${endpoint}/${key}`, handoff, id: grant.agent })}
           <p class="access">${esc(accessText(grant))}</p>
           <div class="actions">
-            <form method="post" action="/api/connect/manage"><input type="hidden" name="action" value="replace"><input type="hidden" name="agent" value="${a}">
-              <button class="secondary" title="Makes a new key and stops the old one">Replace key</button></form>
+            <details class="more"><summary>Replace key</summary>
+              <form method="post" action="/api/connect/manage"><input type="hidden" name="action" value="replace"><input type="hidden" name="agent" value="${a}">
+                <p class="small">Makes a new secret key for ${esc(guide.name)} and stops the old one right away.</p>
+                <button class="secondary">Confirm replace key</button></form>
+            </details>
             <details class="more"><summary>Disconnect ${esc(guide.name)}</summary>
               <form method="post" action="/api/connect/manage"><input type="hidden" name="action" value="disconnect"><input type="hidden" name="agent" value="${a}">
-                <p class="small">${esc(guide.name)} stops reaching your Satchel right away. What it already saved stays in your sheet.</p>
+                <p class="small">${esc(guide.name)} stops reaching your Satchel right away. What it already saved stays in your storage.</p>
                 <button class="danger">Disconnect</button></form>
             </details>
           </div>
@@ -470,20 +531,92 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
 
   const addedNames = [...added].filter((a) => manifest.grants.some((g) => g.agent === a)).map(agentName);
   const banner = url.searchParams.get("welcome")
-    ? `<div class="callout ok"><p><strong>You're set up.</strong> Your context lives in a sheet in your own Drive. Now follow the steps for each assistant below.</p></div>`
+    ? `<div class="callout ok"><p><strong>You're set up.</strong> Your context lives in your own storage. Now follow the steps for each assistant below.</p></div>`
     : addedNames.length
       ? `<div class="callout ok"><p><strong>${esc(listNames(addedNames))} ${addedNames.length > 1 ? "are" : "is"} ready to connect.</strong> Follow the steps below.</p></div>`
       : "";
   const sheetUrl = `https://docs.google.com/spreadsheets/d/${esc(session.spreadsheetId)}`;
   const connected = manifest.grants.map((g) => g.agent);
 
+  // Shared spaces section
+  const spaces = manifest.spaces ?? [];
+  const spacesHtml = spaces.length
+    ? `<div class="card">${spaces
+        .map((sp) => {
+          const target = openTarget(sp.target, deps.key);
+          const joinUrl =
+            target?.kind === "google-sheets"
+              ? `${deps.baseUrl}/api/connect/join?space=${encodeURIComponent(target.spreadsheetId)}&title=${encodeURIComponent(sp.name)}`
+              : "";
+          return `<div class="space-row">
+            <div>
+              <strong>${esc(sp.name)}</strong> <span class="badge">${esc(sp.id)}</span>
+              ${joinUrl ? `<div style="margin-top:6px">${field("Invite link", joinUrl)}</div>` : ""}
+            </div>
+            <details class="more"><summary>Leave space</summary>
+              <form method="post" action="/api/connect/manage">
+                <input type="hidden" name="action" value="leave-space">
+                <input type="hidden" name="spaceId" value="${esc(sp.id)}">
+                <p class="small">Disconnects your assistants from ${esc(sp.name)}. Your own private Satchel is untouched.</p>
+                <button class="danger">Leave ${esc(sp.name)}</button>
+              </form>
+            </details>
+          </div>`;
+        })
+        .join("")}</div>`
+    : `<p class="muted">No shared spaces yet. <a href="/api/connect/space">Create one</a> or <a href="/api/connect/join">join with an invite link</a>.</p>`;
+
+  // Conflicts + active context preview
+  const conflictsHtml = openConflicts.length
+    ? `<div class="callout warn">
+        <p><strong>${openConflicts.length} unresolved conflict${openConflicts.length > 1 ? "s" : ""}</strong> — two assistants edited the same record at once. Both versions were kept:</p>
+        <ul>${openConflicts
+          .slice(0, 5)
+          .map((c) => `<li><strong>${esc(c.proposed.title)}</strong> (proposed by ${esc(c.agent)} ${esc(relativeTime(c.at))})</li>`)
+          .join("")}</ul>
+        <p class="small"><a href="${sheetUrl}" target="_blank" rel="noopener">Open your sheet</a> to review or ask an assistant to call <code>satchel_conflicts</code>.</p>
+      </div>`
+    : "";
+
+  const threads: ThreadRecord[] = [];
+  for (const r of allRecords) {
+    if (r.type === "thread" && threads.length < 4) threads.push(r);
+  }
+  const prefs = allRecords.filter((r) => r.type === "preference").slice(0, 8);
+  const contextHtml =
+    threads.length || prefs.length
+      ? `<div class="context-grid">
+          ${threads
+            .map(
+              (t) => `<div class="context-card">
+                <h4>${esc(t.title)}</h4>
+                ${t.decided.length ? `<ul>${t.decided.slice(0, 3).map((d) => `<li>${esc(d)}</li>`).join("")}</ul>` : ""}
+                ${t.next ? `<div class="next">Next: ${esc(t.next)}</div>` : ""}
+              </div>`,
+            )
+            .join("")}
+          ${
+            prefs.length
+              ? `<div class="context-card"><h4>Preferences</h4><ul>${prefs.map((p) => `<li>${esc(p.title)}</li>`).join("")}</ul></div>`
+              : ""
+          }
+        </div>`
+      : `<p class="muted">Nothing saved yet. Tell a connected assistant something about your preferences or current plans.</p>`;
+
   return html(
     `<h1>Your Satchel</h1>
-     <p class="lede">Everything your assistants share lives in <a href="${sheetUrl}" target="_blank" rel="noopener">your Satchel sheet</a>, in your own Google Drive.</p>
+     <p class="lede">Everything your assistants share lives in <a href="${sheetUrl}" target="_blank" rel="noopener">your Satchel storage</a>, in your own Google Drive.</p>
      ${banner}
+     ${okMsg ? `<div class="callout ok"><p>${esc(okMsg)}</p></div>` : ""}
      ${notice ? `<div class="callout warn"><p>${esc(notice)}</p></div>` : ""}
+     ${conflictsHtml}
      <h2>Your assistants</h2>
      ${cards.length ? cards.join("") : `<p class="muted">No assistants connected yet. Add one below.</p>`}
+     <h2>Shared spaces</h2>
+     ${spacesHtml}
+     <p class="small"><a href="/api/connect/space">Create a shared space</a> · <a href="/api/connect/join">Join with an invite link</a></p>
+     <h2>Active context</h2>
+     ${contextHtml}
      <h2>Add an assistant</h2>
      <form method="post" action="/api/connect/manage" class="card">
        <input type="hidden" name="action" value="add">
@@ -491,7 +624,7 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
        <div class="primary-row"><button>Connect</button></div>
      </form>
      <h2>More</h2>
-     <p><a href="/api/connect/space">Create a shared space</a> so your assistants can work with someone else's. <a href="/docs/">Read the docs</a> for tips and troubleshooting.</p>
+     <p><a href="/docs/">Read the docs</a> for tips, self-hosting, and troubleshooting.</p>
      <p class="small">If you think a key leaked, use <strong>Replace key</strong> on that assistant. To stop every key at once, remove Satchel in your <a href="https://myaccount.google.com/connections" target="_blank" rel="noopener">Google account connections</a>.</p>`,
     200,
     [],
@@ -508,11 +641,14 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
   if (action === "signout") return redirect("/", [clearSession]);
   const session = readSession(req, deps);
   if (!session) return signedOut();
-  const google = await deps.googleFromRefresh(session.refreshToken);
+  let google: GoogleSession;
+  try {
+    google = await deps.googleFromRefresh(session.refreshToken);
+  } catch {
+    return html(`<h1>Your Google session expired</h1><p><a href="/api/connect?action=manage">Sign in again</a></p>`, 200, [clearSession]);
+  }
   const satchel = new Satchel(google.openSheet(session.spreadsheetId));
   const manifest = await satchel.manifest();
-  const agent = agentId(String(form.get("agent") ?? "")) ?? "";
-  const grant = manifest.grants.find((g) => g.agent === agent);
   const back = (q: Record<string, string> = {}) => redirect(`/api/connect/manage${Object.keys(q).length ? `?${new URLSearchParams(q)}` : ""}${q.show ? `#agent-${q.show}` : ""}`);
 
   if (action === "add") {
@@ -521,15 +657,32 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
     for (const a of agents) await satchel.grant(newGrant(a));
     return back({ added: agents.join(",") });
   }
+  if (action === "leave-space") {
+    const spaceId = String(form.get("spaceId") ?? "");
+    const link = (manifest.spaces ?? []).find((s) => s.id === spaceId);
+    if (!link) return back({ notice: "That shared space isn't linked anymore." });
+    await leaveSpace({
+      priv: satchel,
+      spaceId,
+      key: deps.key,
+      openSpace: async (target) => {
+        if (target.kind !== "google-sheets") throw new ValidationError("Only Google Sheets spaces can be left here");
+        return google.openSheet(target.spreadsheetId);
+      },
+    });
+    return back({ ok: `Left "${link.name}". Your private Satchel is untouched.` });
+  }
+  const agent = agentId(String(form.get("agent") ?? "")) ?? "";
+  const grant = manifest.grants.find((g) => g.agent === agent);
   if (!grant) return back({ notice: "That assistant isn't connected." });
   const name = agentName(agent);
   if (action === "replace") {
     await satchel.grant({ ...grant, tokenId: newKeyId() });
-    return back({ show: agent, notice: `${name} has a new key. The old one stopped working, so paste the new one into ${name}.` });
+    return back({ show: agent, ok: `${name} has a new key. The old one stopped working, so paste the new one into ${name}.` });
   }
   if (action === "disconnect") {
     await satchel.revoke(agent);
-    return back({ notice: `${name} is disconnected. What it saved is still in your sheet.` });
+    return back({ ok: `${name} is disconnected. What it saved is still in your storage.` });
   }
   if (action === "note") {
     const text = String(form.get("text") ?? "").trim().slice(0, 4000);
@@ -542,30 +695,52 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
       if (!(err instanceof AccessDeniedError)) throw err;
       await satchel.write({ type: "memory", kind: "semantic", title, body: `From ${name}:\n\n${text}` }, { agent: USER });
     }
-    return back({ show: agent, notice: `Saved ${name}'s note to Satchel. Your other assistants will see it.` });
+    return back({ show: agent, ok: `Saved ${name}'s note to Satchel. Your other assistants will see it.` });
   }
   return back();
 }
 
-const spaceForm = () =>
-  html(`<h1>Create a shared space</h1>
-    <p>A shared space is a separate Google Sheet in your Drive that your assistants and the people you invite (and their assistants) can all use. Nothing from your own Satchel goes there unless you ask.</p>
-    <form method="get" action="/api/connect">
+const spaceForm = (vals: { space?: string; name?: string; invite?: string; error?: string } = {}, status = 200) =>
+  html(
+    `<h1>Create a shared space</h1>
+    <p class="lede">A shared space is a separate store that your assistants and the people you invite (and their assistants) can all use. Nothing from your own Satchel goes there unless you ask.</p>
+    ${vals.error ? `<div class="callout warn"><p>${esc(vals.error)}</p></div>` : ""}
+    <form method="get" action="/api/connect" class="card">
       <input type="hidden" name="action" value="create-space">
-      <label for="space">Space name</label><input id="space" name="space" required maxlength="60" placeholder="Home">
-      <label for="name">Your name, as others will see it</label><input id="name" name="name" required maxlength="60">
-      <label for="invite">Invite by email (comma separated)</label><input id="invite" name="invite" placeholder="alex@example.com">
+      <label for="space">Space name</label><input id="space" name="space" required maxlength="60" placeholder="Home" value="${esc(vals.space ?? "")}">
+      <label for="name">Your name, as others will see it</label><input id="name" name="name" required maxlength="60" value="${esc(vals.name ?? "")}">
+      <label for="invite">Invite by email (comma separated)</label><input id="invite" name="invite" placeholder="alex@example.com" value="${esc(vals.invite ?? "")}">
       <button>Sign in with Google and create</button>
-    </form>`);
+    </form>`,
+    status,
+  );
 
 const joinForm = (url: URL) => {
   const space = url.searchParams.get("space") ?? "";
-  if (!SHEET_ID.test(space)) return html(`<h1>This invite link is incomplete</h1><p>Ask for the link again.</p>`, 400);
-  return html(`<h1>Join a shared space</h1>
-    <p>You'll sign in with Google, then pick the shared sheet so Satchel can open that one file. If you don't have a Satchel yet, one is created for you.</p>
-    <form method="get" action="/api/connect/join">
-      <input type="hidden" name="space" value="${esc(space)}">
-      <label for="name">Your name, as others will see it</label><input id="name" name="name" required maxlength="60">
+  const title = clean(url.searchParams.get("title"), 60);
+  const from = clean(url.searchParams.get("from"), 60);
+  const hasSpace = SHEET_ID.test(space);
+  const heading = title ? `Join “${esc(title)}”` : "Join a shared space";
+  const sub =
+    from && title
+      ? `${esc(from)} invited you to <strong>${esc(title)}</strong>. Sign in with Google, then pick the shared sheet in the picker so Satchel can open that one file.`
+      : "Sign in with Google, then pick the shared sheet so Satchel can open that one file. If you don't have a Satchel yet, one is created for you.";
+  return html(`<h1>${heading}</h1>
+    <p class="lede">${sub}</p>
+    <div class="callout">
+      <strong>What happens next</strong>
+      <ol>
+        <li>You sign in with Google. While Satchel is in testing, Google says it <em>hasn't verified this app</em>: choose <strong>Advanced</strong>, then <strong>Go to Satchel</strong>.</li>
+        <li>A Google Picker opens so you can select the shared sheet${title ? ` (<strong>Satchel: ${esc(title)}</strong>)` : ""} — Satchel never sees anything else in your Drive.</li>
+      </ol>
+    </div>
+    <form method="get" action="/api/connect/join" class="card">
+      ${
+        hasSpace
+          ? `<input type="hidden" name="space" value="${esc(space)}">`
+          : `<label for="space">Invite link or shared sheet ID</label><input id="space" name="space" required maxlength="300" placeholder="Paste the invite link you received">`
+      }
+      <label for="name">Your name, as others will see it</label><input id="name" name="name" required maxlength="60" placeholder="Alex">
       <button>Sign in with Google</button>
     </form>`);
 };
@@ -573,21 +748,34 @@ const joinForm = (url: URL) => {
 function spacePicker(picker: { apiKey: string; appId: string }, accessToken: string, spaceId: string, ticket: string, connectors: string): string {
   const cfg = JSON.stringify({ apiKey: picker.apiKey, appId: picker.appId, token: accessToken, fileId: spaceId }).replace(/</g, "\\u003c");
   return `<h1>One more step</h1>
-    <p>Choose the shared sheet you were invited to. Satchel can then open that one file, and nothing else in your Drive.</p>
-    <form id="join" method="post" action="/api/connect/join">
+    <p class="lede">Choose the shared sheet you were invited to. Satchel can then open that one file, and nothing else in your Drive.</p>
+    <form id="join" method="post" action="/api/connect/join" class="card">
       <input type="hidden" name="ticket" value="${esc(ticket)}"><input type="hidden" name="fileId" id="fileId">
-      <button type="button" id="pick">Choose the shared sheet</button>
+      <button type="button" id="pick" disabled>Loading Google Picker…</button>
+      <p id="pick-err" class="small warn" style="display:none;margin-top:10px"></p>
     </form>
     ${connectors}
     <script>
       const cfg = ${cfg};
-      function open() {
+      const btn = document.getElementById("pick");
+      const errEl = document.getElementById("pick-err");
+      function openPicker() {
         const view = new google.picker.DocsView(google.picker.ViewId.SPREADSHEETS).setFileIds(cfg.fileId).setMode(google.picker.DocsViewMode.LIST);
         new google.picker.PickerBuilder().addView(view).setOAuthToken(cfg.token).setDeveloperKey(cfg.apiKey).setAppId(cfg.appId)
           .setCallback((d) => { if (d.action === google.picker.Action.PICKED) { document.getElementById("fileId").value = d.docs[0].id; document.getElementById("join").submit(); } })
           .build().setVisible(true);
       }
-      document.getElementById("pick").onclick = () => gapi.load("picker", open);
+      window.onGapiLoad = function () {
+        btn.disabled = false;
+        btn.textContent = "Choose the shared sheet";
+        btn.onclick = () => gapi.load("picker", openPicker);
+      };
+      window.onGapiError = function () {
+        btn.disabled = true;
+        btn.textContent = "Picker blocked";
+        errEl.style.display = "block";
+        errEl.textContent = "Couldn't load Google Picker (check ad/script blockers) and reload this page.";
+      };
     </script>
-    <script src="https://apis.google.com/js/api.js" async></script>`;
+    <script src="https://apis.google.com/js/api.js" async onload="onGapiLoad()" onerror="onGapiError()"></script>`;
 }

@@ -289,4 +289,13 @@ describe("shared spaces in the browser", () => {
     );
     expect(res.status).toBe(400);
   });
+
+  it("shows a paste-invite-link form when /api/connect/join is opened without ?space=", async () => {
+    const { d } = deps();
+    const res = await handleConnect(new Request(`${base}/api/connect/join`), d);
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).toContain("Join a shared space");
+    expect(body).toContain('name="space"');
+  });
 });

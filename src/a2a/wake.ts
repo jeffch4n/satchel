@@ -13,7 +13,9 @@ export const MAX_WAKE_ENDPOINTS = 5;
 /** After this many failures in a row an endpoint is skipped until re-registered. */
 export const MAX_WAKE_FAILURES = 10;
 /** Per attempt. A2A recommends 10 to 30 seconds; a serverless request can't wait longer. */
-export const WAKE_TIMEOUT_MS = 10_000;
+export const WAKE_TIMEOUT_MS = 5_000;
+/** Max response body bytes read from an Agent Card or A2A wake reply (guards against OOM). */
+export const MAX_WAKE_RESPONSE_BYTES = 65_536;
 
 const SECRET_PREFIX = "satw1_";
 
@@ -32,8 +34,8 @@ export interface WakeInput extends WakeSecret {
 }
 
 export interface WakeDeps {
-  /** The server key: seals receiver credentials. */
-  key: Buffer;
+  /** The server key (or key ring, primary first): seals/opens receiver credentials. */
+  key: Buffer | Buffer[];
   fetch?: typeof fetch;
   /** Resolve a hostname to IP addresses, to refuse private networks. */
   resolve?: (host: string) => Promise<string[]>;
@@ -56,7 +58,17 @@ for (const [net, bits] of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
   ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4],
 ] as const) blocked.addSubnet(net, bits, "ipv4");
-for (const [net, bits] of [["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8], ["64:ff9b::", 96]] as const) {
+for (const [net, bits] of [
+  ["::", 128],
+  ["::1", 128],
+  ["100::", 64],
+  ["2002::", 16],
+  ["fc00::", 7],
+  ["fe80::", 10],
+  ["ff00::", 8],
+  ["64:ff9b::", 96],
+  ["::ffff:0:0:0", 96],
+] as const) {
   blocked.addSubnet(net, bits, "ipv6");
 }
 
@@ -64,11 +76,44 @@ export function isPrivateAddress(address: string): boolean {
   const v = isIP(address);
   if (v === 4) return blocked.check(address, "ipv4");
   if (v === 6) {
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
-    if (mapped) return blocked.check(mapped[1], "ipv4");
+    const dotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+    if (dotted) return blocked.check(dotted[1], "ipv4");
+    const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(address);
+    if (hexMapped) {
+      const hi = parseInt(hexMapped[1], 16);
+      const lo = parseInt(hexMapped[2], 16);
+      const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      return blocked.check(ipv4, "ipv4");
+    }
     return blocked.check(address, "ipv6");
   }
   return true;
+}
+
+/** Read at most MAX_WAKE_RESPONSE_BYTES of JSON from a remote wake/card response. */
+async function readLimitedJson(res: Response): Promise<unknown> {
+  const cl = Number(res.headers.get("content-length") ?? "0");
+  if (cl > MAX_WAKE_RESPONSE_BYTES) throw new ValidationError("Wake-up response is too large");
+  if (!res.body) return res.json();
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_WAKE_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new ValidationError("Wake-up response is too large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  return text ? JSON.parse(text) : null;
 }
 
 /**
@@ -164,7 +209,7 @@ export async function removeWake(satchel: Satchel, agent: string, id: string): P
 async function endpointFromCard(cardUrl: string, want: A2AVersion | undefined, deps: WakeDeps): Promise<{ url: string; version: A2AVersion }> {
   const res = await timedFetch(deps, cardUrl, { headers: { accept: "application/json" } });
   if (!res.ok) throw new ValidationError(`Couldn't read the Agent Card (HTTP ${res.status})`);
-  const card = (await res.json()) as {
+  const card = (await readLimitedJson(res)) as {
     supportedInterfaces?: { url: string; protocolBinding: string; protocolVersion: string }[];
     url?: string;
     preferredTransport?: string;
@@ -273,7 +318,7 @@ async function deliver(endpoint: WakeEndpoint, m: MessageRecord, original: Messa
       const res = await timedFetch(deps, endpoint.url, { method: "POST", headers, body });
       if (res.ok) {
         if (endpoint.mode === "a2a") {
-          const reply = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+          const reply = (await readLimitedJson(res).catch(() => null)) as { error?: { message?: string } } | null;
           if (reply?.error) throw new Error(`A2A error: ${reply.error.message ?? "unknown"}`);
         }
         return;
@@ -327,6 +372,7 @@ export async function wakeRecipients(satchel: Satchel, m: MessageRecord, deps: W
   // Record failures (and clear them on success) on a fresh copy of the manifest.
   const changed = [...outcomes].some(([id, o]) => !o.ok || manifest.grants.some((g) => g.wake?.some((w) => w.id === id && w.failures)));
   if (changed) {
+    (satchel.storage as { invalidateCache?: () => void }).invalidateCache?.();
     const fresh = await satchel.storage.getManifest();
     if (fresh) {
       const at = new Date().toISOString();
