@@ -1,4 +1,12 @@
-import type { ContextRecord, LogEvent, Manifest, RecordType, Sensitivity } from "./types.js";
+import type { ContextRecord, LogAction, LogEvent, Manifest, RecordType, Sensitivity } from "./types.js";
+
+/** Optional filter pushdown for `readLog()`. */
+export interface LogFilter {
+  recordId?: string;
+  action?: LogAction;
+  since?: string;
+  limit?: number;
+}
 
 /**
  * Raised by `put` / `remove` when `ifVersion` does not match what is stored.
@@ -84,8 +92,8 @@ export interface StorageAdapter {
   /** Append an event that changes no record (e.g. a conflict). */
   appendLog(event: LogEvent): Promise<void>;
 
-  /** All log events, oldest first. */
-  readLog(): Promise<LogEvent[]>;
+  /** Log events, oldest first. Adapters may push filters down to storage. */
+  readLog(filter?: LogFilter): Promise<LogEvent[]>;
 
   /**
    * Optional. Records matching `query`, best first, before grants are applied.

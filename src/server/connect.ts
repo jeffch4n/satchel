@@ -5,6 +5,7 @@ import { VersionConflictError, type StorageAdapter } from "../core/adapter.js";
 import { captureFacts, isCaptureSuggestion, quoteFromBody, reviewSuggestions, textLooksPrivate } from "../core/capture.js";
 import { AccessDeniedError, Satchel, USER, ValidationError } from "../core/satchel.js";
 import { PostgresAdapter } from "../adapters/postgres.js";
+import { GitHubAdapter, GitHubFetchClient } from "../adapters/github.js";
 import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
 import { handoffText } from "../core/handoff.js";
 import type { AgentGrant, ContextRecord, MovedTo, ThreadRecord } from "../core/types.js";
@@ -245,6 +246,7 @@ function openPostgres(deps: StorageDeps, url: string, schema: string): PostgresH
 /** Open any storage target a Satchel can live in. */
 async function openAny(deps: StorageDeps, target: StorageTarget): Promise<{ adapter: StorageAdapter }> {
   if (target.kind === "postgres") return { adapter: openPostgres(deps, target.url, target.schema ?? "satchel").adapter };
+  if (target.kind === "github") return { adapter: new GitHubAdapter(new GitHubFetchClient(target)) };
   return { adapter: (await deps.googleFromRefresh(target.refreshToken)).openSheet(target.spreadsheetId) };
 }
 

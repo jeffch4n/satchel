@@ -413,6 +413,20 @@ export class Satchel {
       return { status: "written", record: proposed };
     } catch (err) {
       if (!(err instanceof VersionConflictError)) throw err;
+      // 3-way CRDT-lite auto-merge for collaborative threads: if both sides
+      // touched disjoint fields or appended distinct list items, merge cleanly.
+      if (err.recordId === proposed.id && ifVersion > 0 && proposed.type === "thread" && err.current?.type === "thread") {
+        const merged = await this.tryMergeThread(ifVersion, err.current, proposed, opts.agent);
+        if (merged) {
+          try {
+            const mergeEvent: LogEvent = { ...event, version: merged.version, record: merged };
+            const { record, replayed } = await this.storage.put(merged, err.current.version, mergeEvent);
+            return { status: replayed ? "replayed" : "written", record };
+          } catch (retryErr) {
+            if (!(retryErr instanceof VersionConflictError)) throw retryErr;
+          }
+        }
+      }
       // A stale write of this record is kept for the user to resolve. A stale
       // version on a record being replaced writes nothing and isn't a second copy.
       if (err.recordId === proposed.id) {
@@ -944,7 +958,7 @@ export class Satchel {
   async conflicts(): Promise<
     { current: ContextRecord | null; proposed: ContextRecord; at: string; agent: string }[]
   > {
-    const log = await this.storage.readLog();
+    const log = await this.storage.readLog({ action: "conflict" });
     const open = [];
     for (const e of log) {
       if (e.action !== "conflict" || !e.record) continue;
@@ -958,7 +972,52 @@ export class Satchel {
 
   /** Every version a record has had, oldest first, for review or undo. */
   async history(id: string): Promise<LogEvent[]> {
-    return (await this.storage.readLog()).filter((e) => e.recordId === id);
+    return this.storage.readLog({ recordId: id });
+  }
+
+  /** Attempt a clean 3-way merge of a thread conflict against its base version in the log. */
+  private async tryMergeThread(
+    baseVersion: number,
+    current: ThreadRecord,
+    proposed: ThreadRecord,
+    agent: string,
+  ): Promise<ThreadRecord | null> {
+    const hist = await this.history(proposed.id);
+    const baseEvent = hist.find((e) => (e.action === "create" || e.action === "update") && e.version === baseVersion && e.record?.type === "thread");
+    const base = baseEvent?.record?.type === "thread" ? baseEvent.record : undefined;
+    if (!base) return null;
+
+    const pickScalar = <T>(b: T, c: T, p: T): { ok: true; value: T } | { ok: false } => {
+      if (p === b) return { ok: true, value: c };
+      if (c === b) return { ok: true, value: p };
+      if (c === p) return { ok: true, value: c };
+      return { ok: false };
+    };
+
+    const title = pickScalar(base.title, current.title, proposed.title);
+    const body = pickScalar(base.body, current.body, proposed.body);
+    const next = pickScalar(base.next, current.next, proposed.next);
+    const status = pickScalar(base.status, current.status, proposed.status);
+    const sensitivity = pickScalar(base.sensitivity, current.sensitivity, proposed.sensitivity);
+    const assignee = pickScalar(base.assignee, current.assignee, proposed.assignee);
+    if (!title.ok || !body.ok || !next.ok || !status.ok || !sensitivity.ok || !assignee.ok) return null;
+
+    const merged: ThreadRecord = {
+      ...current,
+      title: title.value,
+      body: body.value,
+      next: next.value,
+      status: status.value,
+      sensitivity: sensitivity.value,
+      decided: mergeStringSet(base.decided, current.decided, proposed.decided),
+      open: mergeStringSet(base.open, current.open, proposed.open),
+      version: current.version + 1,
+      source: { agent },
+      updatedAt: this.clock(),
+    };
+    if (assignee.value) merged.assignee = assignee.value;
+    else delete merged.assignee;
+    return merged;
   }
 
   private merge(existing: ContextRecord | null, input: RecordInput, agent: string): ContextRecord {
@@ -1231,6 +1290,18 @@ export class Satchel {
     if (!manifest) throw new ValidationError("Call init() first");
     return manifest;
   }
+}
+
+/** Commutative 3-way set merge: preserves additions & removals from both sides relative to base. */
+function mergeStringSet(base: string[], current: string[], proposed: string[]): string[] {
+  const baseSet = new Set(base);
+  const propSet = new Set(proposed);
+  const removedByProp = new Set(base.filter((x) => !propSet.has(x)));
+  const out = current.filter((x) => !removedByProp.has(x));
+  for (const item of proposed) {
+    if (!baseSet.has(item) && !out.includes(item)) out.push(item);
+  }
+  return out;
 }
 
 const retiredMessage = (record: ContextRecord) =>

@@ -190,6 +190,7 @@ async function household(open: (t: Extract<StorageTarget, { kind: "postgres" }>)
         opened.push(decodeURIComponent(new URL(t.url).username));
         return { adapter: open(t) };
       }
+      if (t.kind === "github") throw new Error("unexpected github target in move test");
       return { adapter: sheet(t.spreadsheetId) };
     },
   };

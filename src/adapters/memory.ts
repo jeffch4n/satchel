@@ -1,6 +1,7 @@
 import {
   StoreNotEmptyError,
   VersionConflictError,
+  type LogFilter,
   type PutResult,
   type RecordWrite,
   type SearchHit,
@@ -78,8 +79,13 @@ export class MemoryAdapter implements StorageAdapter {
     if (!this.seen(event.idempotencyKey)) this.log.push(clone(event));
   }
 
-  async readLog(): Promise<LogEvent[]> {
-    return this.log.map(clone);
+  async readLog(filter?: LogFilter): Promise<LogEvent[]> {
+    let events = this.log;
+    if (filter?.recordId) events = events.filter((e) => e.recordId === filter.recordId);
+    if (filter?.action) events = events.filter((e) => e.action === filter.action);
+    if (filter?.since) events = events.filter((e) => e.at >= filter.since!);
+    if (filter?.limit && events.length > filter.limit) events = events.slice(-filter.limit);
+    return events.map(clone);
   }
 
   async importAll(records: ContextRecord[], log: LogEvent[]): Promise<void> {

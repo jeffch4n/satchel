@@ -2,6 +2,7 @@ import pg from "pg";
 import {
   StoreNotEmptyError,
   VersionConflictError,
+  type LogFilter,
   type PutResult,
   type RecordWrite,
   type SearchHit,
@@ -90,6 +91,7 @@ export class PostgresAdapter implements StorageAdapter {
         event jsonb NOT NULL
       );
       CREATE INDEX IF NOT EXISTS log_record_idx ON ${this.s}.log (record_id);
+      CREATE INDEX IF NOT EXISTS log_action_idx ON ${this.s}.log (action);
     `);
     // Stores created before recall existed gain the column here. CREATE TABLE
     // above is unchanged so an existing database is not recreated.
@@ -218,8 +220,33 @@ export class PostgresAdapter implements StorageAdapter {
     );
   }
 
-  async readLog(): Promise<LogEvent[]> {
-    const { rows } = await this.pool.query(`SELECT event FROM ${this.s}.log ORDER BY seq`);
+  async readLog(filter?: LogFilter): Promise<LogEvent[]> {
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.recordId) {
+      params.push(filter.recordId);
+      conds.push(`record_id = $${params.length}`);
+    }
+    if (filter?.action) {
+      params.push(filter.action);
+      conds.push(`action = $${params.length}`);
+    }
+    if (filter?.since) {
+      params.push(filter.since);
+      conds.push(`at >= $${params.length}`);
+    }
+    const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+    if (filter?.limit) {
+      params.push(filter.limit);
+      const { rows } = await this.pool.query(
+        `SELECT event FROM (
+           SELECT seq, event FROM ${this.s}.log ${where} ORDER BY seq DESC LIMIT $${params.length}
+         ) sub ORDER BY seq ASC`,
+        params,
+      );
+      return rows.map((r) => r.event);
+    }
+    const { rows } = await this.pool.query(`SELECT event FROM ${this.s}.log ${where} ORDER BY seq`, params);
     return rows.map((r) => r.event);
   }
 

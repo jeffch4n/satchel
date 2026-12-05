@@ -2,7 +2,10 @@ import { afterAll, describe, expect, it } from "vitest";
 import pg from "pg";
 import {
   exportFiles,
+  FakeGitHubClient,
   FakeSheetsClient,
+  GitHubAdapter,
+  handoffText,
   markdownToRecord,
   MemoryAdapter,
   migrate,
@@ -20,6 +23,7 @@ import { conformance } from "./conformance.js";
 conformance("memory", async () => new MemoryAdapter());
 conformance("google-sheets (fake client)", async () => new SheetsAdapter(new FakeSheetsClient()));
 conformance("google-sheets (request cache)", async () => new SheetsAdapter(new FakeSheetsClient(), { cache: true }));
+conformance("github (fake client)", async () => new GitHubAdapter(new FakeGitHubClient()));
 
 // Postgres runs when DATABASE_URL is set, e.g. postgres://postgres:postgres@localhost/satchel_test
 const url = process.env.DATABASE_URL;
@@ -224,5 +228,58 @@ describe("Markdown records", () => {
     const { citations: _drop, ...old } = cited;
     const read = markdownToRecord(recordToMarkdown(old));
     expect(read.type === "thread" && read.citations).toBeUndefined();
+  });
+});
+
+describe("Advanced features (search, 3-way thread merge, log filters, ranked handoff)", () => {
+  it("auto-merges disjoint thread edits & list appends, and still flags true scalar collisions", async () => {
+    const s = new Satchel(new MemoryAdapter());
+    await s.init();
+    await s.grant({ agent: "muse", read: ["thread"], write: ["thread"] });
+    await s.grant({ agent: "dots", read: ["thread"], write: ["thread"] });
+
+    const created = await s.write(
+      { type: "thread", title: "Groceries", decided: ["Whole Foods"], open: ["Bread"], next: "Check pantry" },
+      { agent: USER },
+    );
+    if (created.status !== "written") throw new Error("expected written");
+
+    // Muse appends "Milk" to open and updates next (v1 -> v2)
+    const r1 = await s.write(
+      { id: created.record.id, type: "thread", addOpen: ["Milk"], next: "Go at 5pm" },
+      { agent: "muse", ifVersion: 1 },
+    );
+    expect(r1.status).toBe("written");
+
+    // Dots was still on v1, appends "Eggs" to open and adds "Cash" to decided -> should auto-merge cleanly!
+    const r2 = await s.write(
+      { id: created.record.id, type: "thread", addOpen: ["Eggs"], addDecided: ["Cash"] },
+      { agent: "dots", ifVersion: 1 },
+    );
+    expect(r2.status).toBe("written");
+    if (r2.status === "written" && r2.record.type === "thread") {
+      expect(r2.record.version).toBe(3);
+      expect(r2.record.open).toEqual(["Bread", "Milk", "Eggs"]);
+      expect(r2.record.decided).toEqual(["Whole Foods", "Cash"]);
+      expect(r2.record.next).toBe("Go at 5pm");
+    }
+
+    // Both editing `next` to different values from v1 must still raise a true conflict
+    const r3 = await s.write(
+      { id: created.record.id, type: "thread", next: "Go at 7pm" },
+      { agent: "dots", ifVersion: 1 },
+    );
+    expect(r3.status).toBe("conflict");
+  });
+
+  it("filters readLog by action and limit", async () => {
+    const s = new Satchel(new MemoryAdapter());
+    await s.init();
+    await s.write({ type: "preference", title: "Hotel preference", body: "Prefer quiet boutique hotels near transit" }, { agent: USER });
+    await s.write({ type: "memory", title: "Tokyo ramen spots", body: "Afuri and Fuunji in Shinjuku" }, { agent: USER });
+    await s.write({ type: "memory", title: "Secret hotel code", body: "VIP hotel door code 9999", sensitivity: "private" }, { agent: USER });
+
+    const logOnly = await s.storage.readLog({ action: "create", limit: 2 });
+    expect(logOnly).toHaveLength(2);
   });
 });

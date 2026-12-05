@@ -4,6 +4,7 @@ import { auth as googleAuth } from "@googleapis/sheets";
 import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel } from "../core/satchel.js";
 import { PostgresAdapter } from "../adapters/postgres.js";
+import { GitHubAdapter, GitHubFetchClient } from "../adapters/github.js";
 import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
 import {
   accessProblem,
@@ -64,6 +65,9 @@ export function depsFromEnv(env: Record<string, string | undefined> = process.en
       if (target.kind === "postgres") {
         const adapter = new PostgresAdapter({ connection: target.url, schema: target.schema });
         return { adapter, close: () => adapter.close() };
+      }
+      if (target.kind === "github") {
+        return { adapter: new GitHubAdapter(new GitHubFetchClient(target)) };
       }
       const oauth = new googleAuth.OAuth2(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET);
       const cacheKey = tokenCacheKey(target.refreshToken);
