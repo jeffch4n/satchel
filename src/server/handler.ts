@@ -3,7 +3,7 @@ import { auth as googleAuth } from "@googleapis/sheets";
 import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel } from "../core/satchel.js";
 import { PostgresAdapter } from "../adapters/postgres.js";
-import { GoogleSheetsClient, SheetsAdapter } from "../adapters/sheets.js";
+import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
 import { InvalidCredentialError, openCredential, openTarget, parseKey, type StorageTarget } from "./credentials.js";
 import { buildMcpServer, type SpaceHandle } from "./tools.js";
 
@@ -34,7 +34,9 @@ export function depsFromEnv(env: Record<string, string | undefined> = process.en
       }
       const oauth = new googleAuth.OAuth2(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET);
       oauth.setCredentials({ refresh_token: target.refreshToken });
-      return { adapter: new SheetsAdapter(new GoogleSheetsClient(oauth, target.spreadsheetId)) };
+      // A new adapter per request, so it may keep what it read for the request:
+      // one Sheets read serves every lookup a tool call makes.
+      return { adapter: new SheetsAdapter(new GoogleSheetsClient(oauth, target.spreadsheetId), { cache: true }) };
     },
   };
 }
@@ -56,6 +58,25 @@ const unauthorized = (message: string) =>
     headers: { "content-type": "application/json", "www-authenticate": "Bearer" },
   });
 
+/** Google refused for quota: tell the client when to come back instead of failing with a 500 it retries at once. */
+export const busy = (err: StorageBusyError) =>
+  new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message: err.message } }), {
+    status: 429,
+    headers: { "content-type": "application/json", "retry-after": String(err.retryAfterSeconds) },
+  });
+
+/** True if the JSON-RPC body (one message or a batch) includes a tools/call. */
+async function callsTools(req: Request): Promise<boolean> {
+  if (req.method !== "POST") return false;
+  try {
+    const body: unknown = await req.clone().json();
+    const msgs = Array.isArray(body) ? body : [body];
+    return msgs.some((m) => (m as { method?: unknown })?.method === "tools/call");
+  } catch {
+    return false; // not JSON: the MCP transport refuses it without storage
+  }
+}
+
 /**
  * Handle one MCP request statelessly: open the credential, connect to the
  * user's own storage, answer, disconnect. Nothing is kept between requests.
@@ -75,7 +96,9 @@ export async function handleMcpRequest(req: Request, deps: HandlerDeps): Promise
   const opened: OpenedStorage[] = [storage];
   try {
     const satchel = new Satchel(storage.adapter);
-    const shared = await sharedSpaces(satchel, cred.agent, deps, opened);
+    // Only tool calls touch storage. initialize, tools/list and notifications
+    // are answered without reading the user's sheet, which saves quota.
+    const shared = (await callsTools(req)) ? await sharedSpaces(satchel, cred.agent, deps, opened) : [];
     const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless
@@ -87,6 +110,9 @@ export async function handleMcpRequest(req: Request, deps: HandlerDeps): Promise
     const body = await res.text();
     await server.close();
     return new Response(body || null, { status: res.status, headers: res.headers });
+  } catch (err) {
+    if (err instanceof StorageBusyError) return busy(err);
+    throw err;
   } finally {
     await Promise.all(opened.map((s) => s.close?.().catch(() => undefined)));
   }

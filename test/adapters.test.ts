@@ -10,12 +10,15 @@ import {
   recordToMarkdown,
   Satchel,
   SheetsAdapter,
+  StorageBusyError,
   USER,
+  withRetry,
 } from "../src/index.js";
 import { conformance } from "./conformance.js";
 
 conformance("memory", async () => new MemoryAdapter());
 conformance("google-sheets (fake client)", async () => new SheetsAdapter(new FakeSheetsClient()));
+conformance("google-sheets (request cache)", async () => new SheetsAdapter(new FakeSheetsClient(), { cache: true }));
 
 // Postgres runs when DATABASE_URL is set, e.g. postgres://postgres:postgres@localhost/satchel_test
 const url = process.env.DATABASE_URL;
@@ -38,6 +41,50 @@ if (pool) {
 }
 
 describe("Google Sheets adapter", () => {
+  it("costs one read and one write per call, and one read per request with the cache", async () => {
+    const client = new FakeSheetsClient();
+    const setup = new Satchel(new SheetsAdapter(client));
+    await setup.init();
+    for (const agent of ["muse", "dots"]) await setup.grant({ agent, read: ["preference", "message"], write: ["preference", "message"] });
+    await setup.write({ type: "preference", title: "Aisle seat" }, { agent: USER });
+    await setup.sendMessage({ to: "dots", body: "one" }, { agent: "muse" });
+    await setup.sendMessage({ to: "dots", body: "two" }, { agent: "muse" });
+
+    // One request: list, check the inbox, sweep, see recipients, mark two read.
+    client.calls.read = client.calls.write = 0;
+    const s = new Satchel(new SheetsAdapter(client, { cache: true }));
+    expect(await s.list("dots", "preference")).toHaveLength(1);
+    const inbox = await s.inbox("dots");
+    await s.sweepExpiredMessages();
+    await s.recipients();
+    await s.markRead("dots", inbox.map((m) => m.id));
+    expect(client.calls.read).toBe(2); // the tabs once, and the log once for the writes
+    expect(client.calls.write).toBe(2); // each message deleted with its log row in one write
+
+    // Without the cache each call reads afresh, but still in one read, and a write is one write.
+    client.calls.read = client.calls.write = 0;
+    const plain = new Satchel(new SheetsAdapter(client));
+    await plain.write({ type: "preference", title: "Window seat" }, { agent: USER });
+    expect(client.calls.write).toBe(1);
+    expect(client.calls.read).toBeLessThanOrEqual(3);
+  });
+
+  it("retries 429s with backoff, then gives a clear busy error", async () => {
+    const quota = Object.assign(new Error("Quota exceeded"), { status: 429 });
+    const waits: number[] = [];
+    const sleep = async (ms: number) => void waits.push(ms);
+    let tries = 0;
+    expect(await withRetry(async () => (++tries < 3 ? Promise.reject(quota) : "ok"), { sleep, baseMs: 100 })).toBe("ok");
+    expect(waits).toHaveLength(2);
+    expect(waits[1]).toBeGreaterThanOrEqual(200);
+    await expect(withRetry(() => Promise.reject(quota), { sleep, baseMs: 1 })).rejects.toBeInstanceOf(StorageBusyError);
+    // A failed write is not retried on a 5xx: it may have landed.
+    tries = 0;
+    const flaky = Object.assign(new Error("backend"), { status: 503 });
+    await expect(withRetry(() => (tries++, Promise.reject(flaky)), { sleep })).rejects.toBe(flaky);
+    expect(tries).toBe(1);
+  });
+
   it("adds the Messages tab to a sheet made before messages existed", async () => {
     const client = new FakeSheetsClient();
     const s = new Satchel(new SheetsAdapter(client));

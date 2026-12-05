@@ -101,15 +101,20 @@ describe("shared spaces", () => {
     expect(handoff).not.toContain("pottery");
     expect(JSON.stringify((await alexMuse("satchel_list")).json())).not.toContain("pottery");
 
-    // Read state is per assistant: Alex's Grok still has it after Muse marks it read.
+    // Read state counts per person in a space: once any of Alex's assistants
+    // has read it, everyone it was for has, so it is deleted.
     const id = sent.json().message.id;
+    expect((await alexGrok("satchel_inbox")).json().messages.map((m: { id: string; space: string }) => [m.id, m.space])).toEqual([[id, (await home.manifest()).space!.id]]);
     expect((await alexMuse("satchel_mark_read", { ids: [id] })).json().marked).toEqual([id]);
     expect((await alexMuse("satchel_inbox")).json().messages).toEqual([]);
-    expect((await alexGrok("satchel_inbox")).json().messages.map((m: { id: string; space: string }) => [m.id, m.space])).toEqual([[id, (await home.manifest()).space!.id]]);
+    expect((await alexGrok("satchel_inbox")).json().messages).toEqual([]);
+    expect(await home.storage.get(id)).toBeNull();
+    expect((await jeffMuse("satchel_inbox", { sent: true, space: "home" })).json().messages).toEqual([]);
 
-    // Jeff sees who has read it.
-    const outbox = (await jeffMuse("satchel_inbox", { sent: true, space: "home" })).json();
-    expect(outbox.messages[0].readBy).toEqual([expect.stringMatching(/^mem_.+\/muse$/)]);
+    // Alex can still answer it; the reply goes back to Jeff's Muse.
+    const reply = await alexMuse("satchel_send_message", { space: "Home", replyTo: id, body: "Yes, I'll do it" });
+    expect(reply.isError).toBe(false);
+    expect((await jeffMuse("satchel_inbox", { space: "home" })).json().messages.map((m: { body: string }) => m.body)).toEqual(["Yes, I'll do it"]);
 
     // Each person reaches the shared sheet with their own Google access.
     expect(opened).toContain("home:rt-jeff");

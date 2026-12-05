@@ -299,7 +299,7 @@ export async function wakeRecipients(satchel: Satchel, m: MessageRecord, deps: W
   const report: WakeReport = { woken: [], waiting: [], failed: [] };
   const manifest = await satchel.storage.getManifest();
   if (!manifest) return report;
-  const original = m.replyTo ? await satchel.storage.get(m.replyTo) : null;
+  const original = m.replyTo ? await satchel.findMessage(USER, m.replyTo) : null;
   const outcomes = new Map<string, { ok: boolean; error?: string }>();
 
   await Promise.all(

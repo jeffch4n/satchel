@@ -18,6 +18,11 @@ export {
   FakeSheetsClient,
   TABS,
   HEADERS,
+  StorageBusyError,
+  withRetry,
+  type RetryOptions,
+  type RowWrite,
+  type SheetsAdapterOptions,
   type SheetsClient,
 } from "./adapters/sheets.js";
 export * from "./a2a/model.js";

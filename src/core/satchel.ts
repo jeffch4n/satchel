@@ -176,6 +176,27 @@ export class Satchel {
     return record;
   }
 
+  /**
+   * A message by id, including one already deleted because everyone it was
+   * for has read it: that last copy comes from the log. Use it to answer or
+   * look up a message, never to list an inbox.
+   */
+  async findMessage(agent: string, id: string): Promise<MessageRecord | null> {
+    const live = await this.storage.get(id);
+    if (live) {
+      const seen = await this.get(agent, id);
+      return seen?.type === "message" ? seen : null;
+    }
+    if (agent !== USER && !(await this.grantFor(agent))?.read.includes("message")) return null;
+    const log = await this.storage.readLog();
+    for (let i = log.length - 1; i >= 0; i--) {
+      const r = log[i].record;
+      if (log[i].recordId !== id || r?.type !== "message") continue;
+      return agent === USER || canSee(r, agent) ? r : null;
+    }
+    return null;
+  }
+
   async write(input: RecordInput, opts: WriteOptions): Promise<WriteResult> {
     if (input.type === "message") {
       throw new ValidationError("Messages are sent with sendMessage and can't be edited; send a reply instead");
@@ -275,8 +296,8 @@ export class Satchel {
 
     let to = input.to;
     if (input.replyTo) {
-      const original = await this.get(opts.agent, input.replyTo);
-      if (original?.type !== "message") throw new ValidationError(`No message ${input.replyTo} that you can read`);
+      const original = await this.findMessage(opts.agent, input.replyTo);
+      if (!original) throw new ValidationError(`No message ${input.replyTo} that you can read`);
       to ??= original.source.agent;
     }
     if (!to) throw new ValidationError("Say who the message is for: an agent name, \"user\", or \"*\" for every agent");
@@ -375,6 +396,7 @@ export class Satchel {
     }
     const marked: string[] = [];
     const skipped: { id: string; reason: string }[] = [];
+    const manifest = await this.storage.getManifest();
     for (const id of ids) {
       let done = false;
       for (let attempt = 0; attempt < 3 && !done; attempt++) {
@@ -391,17 +413,12 @@ export class Satchel {
         }
         const at = this.clock();
         const next: MessageRecord = { ...m, readBy: [...m.readBy, agent], version: m.version + 1, updatedAt: at };
+        const event = { at, recordId: id, recordType: "message" as const, agent, version: next.version, idempotencyKey: ulid(), record: next };
         try {
-          await this.storage.put(next, m.version, {
-            at,
-            action: "update",
-            recordId: id,
-            recordType: "message",
-            agent,
-            version: next.version,
-            idempotencyKey: ulid(),
-            record: next,
-          });
+          // The last reader deletes it: nobody needs it in storage any more.
+          // The log keeps that final copy, so replies and lookups still work.
+          if (readByAll(next, manifest)) await this.storage.remove(id, m.version, { ...event, action: "delete" });
+          else await this.storage.put(next, m.version, { ...event, action: "update" });
           marked.push(id);
           done = true;
         } catch (err) {
@@ -414,14 +431,17 @@ export class Satchel {
   }
 
   /**
-   * Remove messages that expired more than MESSAGE_GRACE_DAYS ago. The log
-   * keeps them. Safe to call often; does at most `max` deletes per call so a
+   * Remove messages everyone they were for has read (such as ones read before
+   * read messages were deleted on the spot), and, as a backstop, messages
+   * that expired more than MESSAGE_GRACE_DAYS ago, read or not. The log keeps
+   * them. Safe to call often; does at most `max` deletes per call so a
    * request stays fast.
    */
   async sweepExpiredMessages(max = 5): Promise<number> {
     const cutoff = new Date(Date.parse(this.clock()) - MESSAGE_GRACE_DAYS * 86_400_000).toISOString();
+    const manifest = await this.storage.getManifest();
     const old = (await this.storage.list("message"))
-      .filter((m): m is MessageRecord => m.type === "message" && m.expiresAt < cutoff)
+      .filter((m): m is MessageRecord => m.type === "message" && (m.expiresAt < cutoff || readByAll(m, manifest)))
       .slice(0, max);
     let removed = 0;
     for (const m of old) {
@@ -691,6 +711,34 @@ export const addressedTo = (m: MessageRecord, agent: string) =>
   m.to === ALL_AGENTS ||
   m.to === ALL_MEMBERS ||
   (memberOf(agent) !== undefined && m.to === memberOf(agent));
+
+/**
+ * Whether everyone a message was for has read it, so it can be deleted.
+ * - One agent, or "user": that one has read it.
+ * - "*" in a private Satchel: every other agent that can read messages.
+ * - In a shared space, read state counts per member (a person), since a
+ *   space doesn't list each member's assistants: a member has read it when
+ *   any of their assistants has. A message to a member needs that member;
+ *   "all" (or "*") needs every member except the sender's own.
+ * With nobody to read it, it is never "read by all" and waits for expiry.
+ */
+export function readByAll(m: MessageRecord, manifest: Manifest | null): boolean {
+  const shared = manifest?.space?.kind === "shared";
+  const memberRead = (memberId: string) => m.readBy.some((r) => memberOf(r) === memberId);
+  if (m.to === ALL_AGENTS || m.to === ALL_MEMBERS) {
+    if (shared) {
+      const sender = memberOf(m.source.agent);
+      const members = (manifest!.members ?? []).map((x) => x.memberId).filter((id) => id !== sender);
+      return members.length > 0 && members.every(memberRead);
+    }
+    const agents = (manifest?.grants ?? [])
+      .filter((g) => g.read.includes("message") && g.agent !== m.source.agent)
+      .map((g) => g.agent);
+    return agents.length > 0 && agents.every((a) => m.readBy.includes(a));
+  }
+  if (shared && manifest!.members?.some((x) => x.memberId === m.to)) return memberRead(m.to);
+  return m.readBy.includes(m.to);
+}
 
 /** An agent sees messages addressed to it, or sent by it. */
 const canSee = (m: MessageRecord, agent: string) => addressedTo(m, agent) || m.source.agent === agent;
