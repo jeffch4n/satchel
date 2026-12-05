@@ -73,7 +73,7 @@ const HASH_COL: Record<RecordType, number> = { preference: 11, memory: 12, threa
 function rowHash(r: ContextRecord): string {
   const parts = [r.title, r.body, r.status, r.sensitivity];
   if (r.type === "memory") parts.push(r.kind);
-  if (r.type === "thread") parts.push(joinLines(r.decided), joinLines(r.open), r.next, r.assignee ?? "");
+  if (r.type === "thread") parts.push(decidedCell(r), joinLines(r.open), r.next, r.assignee ?? "");
   if (r.type === "message") parts.push(r.to, r.replyTo ?? "", r.threadId ?? "", r.expiresAt, joinLines(r.readBy));
   // Only when set, so a row written before these columns existed still matches.
   if (r.supersededBy || r.forgottenAt || r.forgottenBy || r.supersedes?.length) {
@@ -86,13 +86,45 @@ function rowHash(r: ContextRecord): string {
 const joinLines = (items: string[]) => items.join("\n");
 const splitLines = (cell: string) => (cell ? cell.split("\n").filter((s) => s.trim()) : []);
 
+/**
+ * Citations live on the decided line (`text [[src:id,id]]`) so a sheet made
+ * before citations existed keeps the same columns and the same row hash when
+ * nothing is cited. A line without the marker is a plain decided item.
+ */
+const SOURCE_MARK = /^(.*) \[\[src:([A-Za-z0-9_-]{1,80}(?:,[A-Za-z0-9_-]{1,80})*)\]\]$/;
+
+function decidedCell(r: { decided: string[]; citations?: Record<string, string[]> }): string {
+  return r.decided
+    .map((text) => {
+      const ids = r.citations?.[text];
+      return ids?.length ? `${text} [[src:${ids.join(",")}]]` : text;
+    })
+    .join("\n");
+}
+
+function parseDecidedCell(cell: string): { decided: string[]; citations?: Record<string, string[]> } {
+  const decided: string[] = [];
+  const citations: Record<string, string[]> = {};
+  for (const line of splitLines(cell)) {
+    const mark = SOURCE_MARK.exec(line);
+    if (!mark?.[1]) {
+      decided.push(line);
+      continue;
+    }
+    const ids = [...new Set(mark[2].split(","))];
+    decided.push(mark[1]);
+    citations[mark[1]] = ids;
+  }
+  return Object.keys(citations).length ? { decided, citations } : { decided };
+}
+
 function recordToRow(r: ContextRecord): string[] {
   const row = [
     r.id, r.title, r.body, r.status, r.sensitivity, String(r.version),
     r.source.agent, r.source.url ?? "", r.observedAt ?? "", r.createdAt, r.updatedAt,
   ];
   if (r.type === "memory") row.push(r.kind);
-  if (r.type === "thread") row.push(joinLines(r.decided), joinLines(r.open), r.next, r.assignee ?? "");
+  if (r.type === "thread") row.push(decidedCell(r), joinLines(r.open), r.next, r.assignee ?? "");
   if (r.type === "message") row.push(r.to, r.replyTo ?? "", r.threadId ?? "", r.expiresAt, joinLines(r.readBy));
   row.push(rowHash(r));
   row.push(r.supersededBy ?? "", r.forgottenAt ?? "", r.forgottenBy ?? "", joinLines(r.supersedes ?? []));
@@ -133,8 +165,17 @@ function rowToRecord(type: RecordType, row: string[]): ContextRecord {
     case "memory":
       return applyLife(type, row, { ...base, type, kind: (cell(11) || "semantic") as MemoryKind });
     case "thread": {
-      const t = { ...base, type, decided: splitLines(cell(11)), open: splitLines(cell(12)), next: cell(13) };
-      return applyLife(type, row, cell(14) ? { ...t, assignee: cell(14) } : t);
+      const parsed = parseDecidedCell(cell(11));
+      const t = {
+        ...base,
+        type,
+        decided: parsed.decided,
+        open: splitLines(cell(12)),
+        next: cell(13),
+        ...(parsed.citations ? { citations: parsed.citations } : {}),
+        ...(cell(14) ? { assignee: cell(14) } : {}),
+      };
+      return applyLife(type, row, t);
     }
     case "message": {
       const m = { ...base, type, to: cell(11), expiresAt: cell(14), readBy: splitLines(cell(15)) };

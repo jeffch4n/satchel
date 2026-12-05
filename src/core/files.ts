@@ -35,7 +35,7 @@ const FOLDERS: Record<RecordType, string> = {
 const KEY_ORDER = [
   "id", "type", "title", "version", "status", "sensitivity", "source",
   "observedAt", "createdAt", "updatedAt", "supersededBy", "supersedes", "forgottenAt", "forgottenBy",
-  "kind", "decided", "open", "next", "assignee",
+  "kind", "decided", "open", "next", "assignee", "citations",
   "to", "replyTo", "threadId", "expiresAt", "readBy",
 ];
 

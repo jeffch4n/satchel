@@ -188,8 +188,9 @@ All existing tools gain an optional `space` argument (id or name). Without it, r
 | `satchel_spaces` | New. Lists the spaces this agent can use, with their names, kinds and the agent's permissions in each. |
 | `satchel_handoff` | Returns one section per space: "Your context", then "Home (shared with Alex)". Unread messages addressed to this agent or member come first. |
 | `satchel_list`, `satchel_get` | Results carry `space`. Record ids are unique per space, so `get` takes the space too. |
-| `satchel_write` | `space` required for shared spaces. Rejects `sensitivity: "private"` there. New field `assignee` (threads). `supersedes` replaces current records in that same space only. |
-| `satchel_forget` | Previews, then soft-deletes, in one space (private unless `space` is set). A reader can't forget. |
+| `satchel_write` | `space` required for shared spaces. Rejects `sensitivity: "private"` there. New field `assignee` (threads). `supersedes` replaces current records in that same space only, including suggestions. |
+| `satchel_forget` | Previews, then soft-deletes, in one space (private unless `space` is set). A reader can't forget. Suggestions can be forgotten. |
+| `satchel_capture` | Optional `space`. Suggestions are written only in that space. Private-looking facts are dropped in a shared space, never copied from the private Satchel. |
 | `satchel_send_message` | Already built. Gains `space`; `to` may name a member or `all` there. |
 | `satchel_inbox`, `satchel_mark_read` | Already built. Gain `space`; without it, the inbox covers every space. |
 

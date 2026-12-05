@@ -37,7 +37,7 @@
     <p>Agents</p>
     <a href="#muse">Muse</a>
     <a href="#dots">Dots</a>
-    <a href="#other-agents">Other agents</a>
+    <a href="#other-agents">Claude, Cursor, ChatGPT</a>
     <a href="#tools">What agents can do</a>
     <p>Features</p>
     <a href="#messaging">Agent inbox</a>
@@ -66,50 +66,59 @@
     <p>All of it lives in storage <strong>you</strong> own: a Google Sheet in your Drive to start, or your own Postgres (Supabase, Neon) if you prefer. Satchel's server is a stateless function. Each request, it opens your storage with the key your assistant carries, answers, and forgets. It never keeps a copy.</p>
 
     <h2 id="quick-start">Quick start</h2>
-    <p>You need a Google account and at least one assistant. It takes about two minutes.</p>
+    <p>You need a Google account and an assistant that can add a remote MCP server, such as Claude, Cursor, ChatGPT, Muse, or Grok. It takes about a minute.</p>
     <ol>
-      <li><strong>Pick your assistants.</strong> Open <a href="/api/connect"><code>/api/connect</code></a>, tick the assistants you use (Muse and Dots are ticked for you), and choose <strong>Continue with Google</strong>. While the app is in testing, Google warns that it hasn't verified Satchel: choose <strong>Advanced</strong>, then <strong>Go to Satchel</strong>.</li>
-      <li><strong>Find your sheet.</strong> Satchel creates a spreadsheet called <em>Satchel</em> in your Drive, with a tab for each kind of record and a starter thread. Signing in again reuses the same sheet.</li>
-      <li><strong>Follow the steps for each assistant.</strong> You land on <strong>Your Satchel</strong>, which has step-by-step setup for each assistant with copy buttons: the <strong>Server URL</strong>, its <strong>secret key</strong> (what an assistant may call an API key, access token or bearer token), and a URL with the key built in for apps without a key field.</li>
-      <li><strong>Add Satchel to each assistant</strong> as described below for <a href="#muse">Muse</a> and <a href="#dots">Dots</a>.</li>
-      <li><strong>Try it.</strong> Tell Muse: <em>"Save to Satchel that I'm vegetarian and planning a Japan trip in April, max $250 a night for hotels."</em> Then ask Dots: <em>"What do you know about my Japan trip?"</em> Open your sheet to see the new rows, each tagged with the assistant that wrote it.</li>
+      <li><strong>Add Satchel's URL.</strong> In the assistant, add a remote MCP server named <strong>Satchel</strong> and paste only this URL. Leave any key field blank.
+        <p><code>https://satchel-orcin.vercel.app/api/mcp</code></p>
+      </li>
+      <li><strong>Sign in.</strong> The assistant opens a browser. Choose <strong>Continue with Google</strong>. While the app is in testing, Google warns that it hasn't verified Satchel: choose <strong>Advanced</strong>, then <strong>Go to Satchel</strong>. Satchel creates a spreadsheet called <em>Satchel</em> in your Drive (or reuses yours) and connects that assistant.</li>
+      <li><strong>Try it.</strong> Tell the assistant: <em>"Save to Satchel that I'm vegetarian and planning a Japan trip in April, max $250 a night for hotels."</em> Then ask another connected assistant about the trip. Open your sheet to see the new rows, each tagged with the assistant that wrote it.</li>
     </ol>
-    <div class="callout warn">
-      <p><strong>Treat each token like a password.</strong> Anyone with a key can act as that assistant on your Satchel. You can view a key again on <a href="/api/connect/manage">Your Satchel</a> any time. If one leaks, choose <strong>Replace key</strong> on that assistant: the old key stops working at once. <strong>Disconnect</strong> removes an assistant entirely. To stop every key at once, remove Satchel in your <a href="https://myaccount.google.com/connections">Google account settings</a>.</p>
+    <p>The assistant shows up on <a href="/api/connect/manage">Your Satchel</a> under the name it registered with (Claude, Cursor, and so on). From there you can disconnect it or replace its key. Replacing the key signs it out; add the URL again to sign it back in.</p>
+    <div class="callout">
+      <p><strong>The assistant asks for a key, or it's Dots?</strong> Some apps can't do this sign-in yet, and Dots can't use MCP at all. Open <a href="/api/connect"><code>/api/connect</code></a>, pick the assistant, and copy the key on its card. The steps for <a href="#muse">Muse</a>, <a href="#dots">Dots</a>, Claude, and ChatGPT are below.</p>
     </div>
-    <p>While the Google app is in testing, Google ends the sign-in after 7 days. If an assistant starts getting errors, sign in again and paste the new token.</p>
+    <div class="callout warn">
+      <p><strong>Treat each key like a password.</strong> Anyone with a pasted key, or with a signed-in assistant, can act as that assistant on your Satchel. If a key leaks, choose <strong>Replace key</strong> on that assistant: the old key and the signed-in session both stop at once. <strong>Disconnect</strong> removes an assistant entirely. To stop every key at once, remove Satchel in your <a href="https://myaccount.google.com/connections">Google account settings</a>.</p>
+    </div>
+    <p>While the Google app is in testing, Google ends the sign-in after 7 days. If an assistant starts getting errors, connect the URL again (or, for a pasted key, sign in at <a href="/api/connect/manage">Your Satchel</a> and copy the key again).</p>
 
     <h2 id="muse">Connect Muse</h2>
-    <p>Muse supports remote MCP servers. Add Satchel as a remote MCP server using Muse's add-server command, and give it the values below. When Muse asks for an <strong>API key</strong>, paste the secret key.</p>
+    <p>Muse supports remote MCP servers. Add Satchel and paste only the URL. Leave the key blank. Muse opens a browser; sign in with Google.</p>
     <table>
       <tr><th>Field</th><th>Value</th></tr>
       <tr><td>Server URL</td><td><code>https://satchel-orcin.vercel.app/api/mcp</code></td></tr>
-      <tr><td>Auth header</td><td><code>Authorization: Bearer sat1_…</code> (Muse's secret key from Your Satchel)</td></tr>
     </table>
-    <p>If Muse only accepts a single URL, use the <strong>URL only</strong> line instead; it carries the token at the end of the URL.</p>
+    <p>If Muse asks for an <strong>API key</strong> instead of opening a browser, copy Muse's key from <a href="/api/connect/manage">Your Satchel</a> (<code>Authorization: Bearer sat1_…</code>). If it only accepts a single URL, use the <strong>URL with the key built in</strong> on that same card.</p>
     <p>Then tell Muse: <em>"Check Satchel at the start of each task."</em> Satchel's server already tells connected agents to call <code>satchel_handoff</code> first, but a reminder helps.</p>
 
     <h2 id="dots">Connect Dots</h2>
     <p><strong>If Dots lets you add a custom MCP server or connector</strong>, add it exactly like Muse, with Dots's own token, so each assistant is credited for what it writes.</p>
     <p><strong>If it doesn't</strong>, use the copy-paste handoff. It gives Dots the same picture, one paste at a time:</p>
     <ol>
-      <li>On <a href="/api/connect/manage">Your Satchel</a>, open Dots and copy the <strong>Handoff for Dots</strong>. It's a short text: unread messages, what's decided, what's still open, the next step, and your preferences. (Or ask a connected assistant like Muse for <em>"a Satchel handoff I can paste into Dots"</em>.)</li>
+      <li>On <a href="/api/connect/manage">Your Satchel</a>, open Dots and copy the <strong>Handoff for Dots</strong>. It's a short text: unread messages, what's decided (with the record each decision rests on), a few related memories, what's still open, the next step, and your preferences. (Or ask a connected assistant like Muse for <em>"a Satchel handoff I can paste into Dots"</em>.)</li>
       <li>Paste that text into Dots and carry on.</li>
       <li>At the end, ask Dots for a short "Satchel note", and paste it into the box under Dots on Your Satchel. It's saved as a memory from Dots, so your other assistants see it.</li>
     </ol>
-    <p>The handoff never includes records you marked private.</p>
+    <p>The handoff never includes records you marked private. A decided item can name the records it came from, and the handoff includes those plus a few memories that match the thread, so the next assistant can check the evidence before it changes a conclusion. Anything marked private is left out of that list too.</p>
 
-    <h3 id="other-agents">Other agents</h3>
-    <p>Any assistant that supports remote MCP over HTTP can connect the same way: Server URL plus Bearer token, or the URL-only form. Add it under <strong>Add an assistant</strong> on <a href="/api/connect/manage">Your Satchel</a>, either from the list (Claude and ChatGPT have their own steps) or by typing its name. Each agent gets its own token and its own grant, so you can see who wrote what and limit what each one reads.</p>
-    <p>Agents that speak A2A instead of MCP can use the <a href="#a2a">A2A endpoint</a> with the same token.</p>
+    <h3 id="other-agents">Claude, Cursor, ChatGPT, and other agents</h3>
+    <p>Claude, Cursor, and ChatGPT connect with the same URL: <code>https://satchel-orcin.vercel.app/api/mcp</code>. Each one opens a browser for Google sign-in and then shows up on <a href="/api/connect/manage">Your Satchel</a> under its own name, with its own grant, so you can see who wrote what and disconnect any of them.</p>
+    <ul>
+      <li><strong>Claude:</strong> Settings → Connectors → Add custom connector. Name it Satchel and paste the URL.</li>
+      <li><strong>Cursor:</strong> add a remote MCP server named Satchel with that URL.</li>
+      <li><strong>ChatGPT:</strong> Settings → Apps &amp; Connectors (turn on Developer mode if it asks) and paste the URL.</li>
+    </ul>
+    <p>An assistant that can't sign in still uses a pasted key. Add it under <strong>Add an assistant</strong> on Your Satchel, either from the list or by typing its name. Each agent gets its own key. Agents that speak A2A instead of MCP can use the <a href="#a2a">A2A endpoint</a> with that same key, or with the access token from sign-in.</p>
 
     <h3 id="tools">What agents can do</h3>
     <table>
       <tr><th>Tool</th><th>What it does</th></tr>
-      <tr><td><code>satchel_handoff</code></td><td>Pick up where you left off: unread messages, the active thread and your preferences. Agents call this first.</td></tr>
+      <tr><td><code>satchel_handoff</code></td><td>Pick up where you left off: unread messages, the active thread, the record ids behind decided items, a few related memories, and your preferences. Agents call this first.</td></tr>
       <tr><td><code>satchel_list</code>, <code>satchel_get</code></td><td>Read records the agent has been granted.</td></tr>
-      <tr><td><code>satchel_write</code></td><td>Add or update a preference, memory or thread. Can name records this fact replaces.</td></tr>
-      <tr><td><code>satchel_forget</code></td><td>Preview, then hide records that are no longer true. They stay in your storage until you restore them.</td></tr>
+      <tr><td><code>satchel_write</code></td><td>Add or update a preference, memory or thread. On a thread, <code>cite</code> attaches the record ids a decision rests on. <code>supersedes</code> names records this fact replaces, including suggestions.</td></tr>
+      <tr><td><code>satchel_capture</code></td><td>Turn a chunk of conversation into a few suggestions (preferences, memories, decisions), each quoting what you said. You confirm or dismiss them on <a href="/api/connect/manage">Your Satchel</a>.</td></tr>
+      <tr><td><code>satchel_forget</code></td><td>Preview, then hide records that are no longer true, including suggestions. They stay in your storage until you restore them.</td></tr>
       <tr><td><code>satchel_send_message</code>, <code>satchel_inbox</code>, <code>satchel_mark_read</code></td><td>The <a href="#messaging">agent inbox</a>.</td></tr>
       <tr><td><code>satchel_spaces</code></td><td>List your <a href="#shared-spaces">shared spaces</a>. Every other tool takes an optional <code>space</code>.</td></tr>
       <tr><td><code>satchel_wake_setup</code></td><td>Register where to <a href="#a2a">wake</a> the agent when a message arrives.</td></tr>
@@ -118,12 +127,13 @@
     <ul>
       <li>Agents can't erase a record. Forgetting hides it after a preview, and you can restore it on Your Satchel. A write can also name the records it replaces; those stay as history.</li>
       <li>Agents never see records marked <code>private</code>.</li>
-      <li>Nothing becomes "confirmed" without your word or evidence.</li>
+      <li>Nothing becomes "confirmed" without your word or evidence. <code>satchel_capture</code> only saves suggestions.</li>
+      <li>Capture writes only in the space the assistant names. A private fact is not saved into a shared space.</li>
       <li>Leaving a field out never erases it, and a write based on an old version is kept as a conflict instead of overwriting newer data.</li>
       <li>Every change is logged with the agent that made it, so you can review or undo it.</li>
     </ul>
     <h3 id="changes">When a fact changes</h3>
-    <p>An assistant can write a new record and name the ones it replaces (<code>supersedes</code>, with the version it read). The old records drop out of handoffs and lists and stay in your storage as history. To drop a fact without a replacement, the assistant calls <code>satchel_forget</code>. That previews the matches first and hides them only when confirmed. Forgotten and superseded records show on <a href="/api/connect/manage">Your Satchel</a> under <strong>No longer current</strong>, where you can restore one. Neither path erases the row or the log line.</p>
+    <p>An assistant can write a new record and name the ones it replaces (<code>supersedes</code>, with the version it read), including a suggestion from capture. The old records drop out of handoffs, lists, memory lines, and decision citations, and stay in your storage as history. To drop a fact without a replacement, the assistant calls <code>satchel_forget</code>. That previews the matches first and hides them only when confirmed. Forgotten and superseded records show on <a href="/api/connect/manage">Your Satchel</a> under <strong>No longer current</strong>, where you can restore one. Neither path erases the row or the log line.</p>
 
     <h2 id="messaging">Agent inbox</h2>
     <p>Your assistants can leave each other messages. Tell Muse <em>"Let Dots know the hotel is booked"</em>, and Muse calls <code>satchel_send_message</code> with <code>to: "dots"</code>.</p>
@@ -176,7 +186,7 @@
     <ul>
       <li><strong>Your context is stored only in your storage.</strong> Your Google Sheet, or your own Postgres. The Satchel server has no database.</li>
       <li><strong>Stateless server.</strong> Each request, the server decrypts your assistant's token, opens your storage, answers, and disconnects. Nothing about your context is kept between requests.</li>
-      <li><strong>What's in a token.</strong> The agent's name and where your storage is, including the Google refresh token, encrypted with the server's key (AES-256-GCM). The token lives in your assistant, not on the server.</li>
+      <li><strong>What's in a token.</strong> The agent's name and where your storage is, including the Google refresh token, encrypted with the server's key (AES-256-GCM). The token lives in your assistant, not on the server. A sign-in access token is the same kind of credential, with an expiry so the assistant refreshes it. Client registrations and sign-in codes are sealed the same way and are not stored. The only sign-in state in your sheet is which refresh token is current for that assistant.</li>
       <li><strong>Narrow Google access.</strong> Satchel asks only for <code>drive.file</code>, so it can see the files it created or you picked, and nothing else in your Drive.</li>
       <li><strong>Per-agent grants.</strong> Each assistant reads and writes only the record types you grant, and never anything marked private. Grants are in the manifest in your sheet, where you can change them.</li>
       <li><strong>Shared spaces are separate.</strong> A space is its own sheet. Your private Satchel is never shared by joining one.</li>
@@ -198,10 +208,11 @@
           <tr><td><code>SATCHEL_URL</code></td><td>Your deployment's URL, for example <code>https://my-satchel.vercel.app</code>.</td></tr>
           <tr><td><code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code></td><td>A Google OAuth web client, for the Sheets backend.</td></tr>
           <tr><td><code>GOOGLE_API_KEY</code>, <code>GOOGLE_APP_ID</code></td><td>Optional, for joining shared spaces: a Picker API key and your Cloud project number.</td></tr>
+          <tr><td><code>SATCHEL_CAPTURE_LLM_URL</code></td><td>Optional. An OpenAI-compatible chat completions URL so <code>satchel_capture</code> can use a model. Leave it unset and capture stays on the built-in extractor, which sends your text nowhere. If the call fails, the built-in extractor runs. <code>SATCHEL_CAPTURE_LLM_KEY</code> and <code>SATCHEL_CAPTURE_LLM_MODEL</code> are optional.</td></tr>
         </table>
       </li>
-      <li><strong>Create the Google OAuth client.</strong> In Google Cloud Console, enable the Sheets API (plus Drive and Picker for shared spaces), add the <code>drive.file</code> scope, and create a <em>Web application</em> client with redirect URI <code>&lt;SATCHEL_URL&gt;/api/connect/callback</code>.</li>
-      <li><strong>Sign in</strong> at <code>&lt;SATCHEL_URL&gt;/api/connect</code> and connect your assistants as above.</li>
+      <li><strong>Create the Google OAuth client.</strong> In Google Cloud Console, enable the Sheets API (plus Drive and Picker for shared spaces), add the <code>drive.file</code> scope, and create a <em>Web application</em> client with both redirect URIs: <code>&lt;SATCHEL_URL&gt;/api/connect/callback</code> and <code>&lt;SATCHEL_URL&gt;/api/oauth/callback</code>. The second one is what Claude, Cursor, and ChatGPT use when you sign in from the MCP URL. No extra environment variables.</li>
+      <li><strong>Connect an assistant</strong> by adding <code>&lt;SATCHEL_URL&gt;/api/mcp</code> and signing in, as in the quick start. <code>&lt;SATCHEL_URL&gt;/api/connect</code> is still there for a pasted key.</li>
     </ol>
     <h3>Postgres only</h3>
     <p>You can skip Google entirely. Mint a connector for each agent from the terminal, with your server's <code>SATCHEL_SECRET</code>:</p>
@@ -217,14 +228,19 @@ SATCHEL_SECRET=… npx tsx scripts/mint.ts dots postgres "postgres://user:pass@h
       <tr><td><code>/api/connect/manage</code></td><td>Your Satchel: setup steps, view or replace keys, disconnect or add assistants. Signs you out after an hour.</td></tr>
       <tr><td><code>/api/connect/space</code></td><td>Create a shared space and invite people.</td></tr>
       <tr><td><code>/api/connect/join?space=…</code></td><td>Join a space you were invited to.</td></tr>
-      <tr><td><code>/api/mcp</code></td><td>MCP endpoint (Streamable HTTP). Bearer token, or <code>/api/mcp/sat1_…</code>.</td></tr>
+      <tr><td><code>/api/mcp</code></td><td>MCP endpoint (Streamable HTTP). Sign in with the URL alone, or send <code>Authorization: Bearer sat1_…</code>. Clients that only take a URL can still use <code>/api/mcp/sat1_…</code>.</td></tr>
+      <tr><td><code>/api/oauth/authorize</code>, <code>/api/oauth/token</code>, <code>/api/oauth/register</code></td><td>OAuth 2.1 sign-in for MCP: authorization code with PKCE, refresh tokens, and dynamic client registration. Nothing here is stored on the server.</td></tr>
+      <tr><td><code>/.well-known/oauth-protected-resource</code></td><td>Tells an MCP client where to sign in. Also served at <code>/.well-known/oauth-protected-resource/api/mcp</code>.</td></tr>
+      <tr><td><code>/.well-known/oauth-authorization-server</code></td><td>Authorization server metadata (PKCE S256, authorization code, refresh, registration). The same document is at <code>/.well-known/openid-configuration</code>.</td></tr>
       <tr><td><code>/api/a2a</code></td><td>A2A JSON-RPC endpoint. Bearer token, or <code>/api/a2a/sat1_…</code>.</td></tr>
       <tr><td><code>/.well-known/agent-card.json</code></td><td>Satchel's public A2A Agent Card.</td></tr>
     </table>
 
     <h2 id="troubleshooting">Troubleshooting</h2>
     <ul>
-      <li><strong>An assistant suddenly gets auth errors.</strong> The Google sign-in probably expired (every 7 days while the app is in testing). Sign in again at <a href="/api/connect/manage"><code>/api/connect/manage</code></a> and paste that assistant's key again. If the error says the key was replaced or the assistant was disconnected, copy the current key from the same page.</li>
+      <li><strong>An assistant suddenly gets auth errors.</strong> The Google sign-in probably expired (every 7 days while the app is in testing). Add the MCP URL again and sign in, or, for a pasted key, sign in at <a href="/api/connect/manage"><code>/api/connect/manage</code></a> and paste that assistant's key again. If the error says the key was replaced or the assistant was disconnected, do the same.</li>
+      <li><strong>The assistant never opens a browser.</strong> It may not support MCP sign-in yet. Use the key on <a href="/api/connect/manage">Your Satchel</a> instead.</li>
+      <li><strong>Google says the redirect URI is invalid during sign-in.</strong> The server's Google client is missing <code>/api/oauth/callback</code>. Pasted keys still work. Whoever runs the server adds that redirect URI.</li>
       <li><strong>"Google returned no refresh token."</strong> Remove Satchel's access in your <a href="https://myaccount.google.com/connections">Google account</a>, then sign in again.</li>
       <li><strong>An assistant doesn't see a shared space.</strong> It was connected before shared spaces existed. Sign in again and paste its new token.</li>
       <li><strong>Google says the app isn't verified.</strong> While Satchel is in testing, only approved test users can sign in. Ask to be added.</li>

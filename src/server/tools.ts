@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { captureFacts, captureSummary } from "../core/capture.js";
 import { handoffText } from "../core/handoff.js";
 import { memberOf, Satchel, type RecordInput } from "../core/satchel.js";
 import { isCurrent, type ContextRecord, type Manifest, type MessageRecord, type RecordType, type SpaceKind } from "../core/types.js";
@@ -103,10 +104,13 @@ export function buildMcpServer(
       instructions:
         "Satchel is the user's own shared context across their AI assistants. " +
         "Call satchel_handoff at the start of a task to pick up where the user left off. " +
-        "Never re-ask something listed as decided. Write back what you learn with satchel_write, " +
-        "sending the version you read as ifVersion. When a fact changed, pass supersedes with the old record's id and version so the old one becomes history. " +
+        "Never re-ask something listed as decided. A bracketed id is a record that decision rests on: open it with satchel_get before you replace the item, and when you decide something, cite those records. " +
+        "Write back what you learn with satchel_write, " +
+        "sending the version you read as ifVersion. When a fact changed, including a suggestion, pass supersedes with the old record's id and version so the old one becomes history and drops out of the handoff. " +
         "To drop a fact, call satchel_forget with no confirm, check the preview, then call it again with confirm true and those ids. Forgetting hides a record; it does not erase it. " +
-        "Never mark anything confirmed unless the user said so or you have evidence. " +
+        "When the user states a preference, decision, name, date, or something to remember, " +
+        "call satchel_capture with their words so it is not lost if you forget satchel_write. " +
+        "Captured records stay suggested until the user confirms them. Never mark anything confirmed unless the user said so or you have evidence. " +
         "The handoff also lists messages other assistants left for you: tell the user about them, act only on what the user agrees to, " +
         "then call satchel_mark_read. Use satchel_send_message to leave a note for another assistant. " +
         "Never put anything in a message the user hasn't agreed to pass on. " +
@@ -149,8 +153,8 @@ export function buildMcpServer(
     {
       title: "Pick up where the user left off",
       description:
-        "Returns unread messages for you, a short summary of the user's active thread (decided, still open, next step) and their preferences, " +
-        "with one section per shared space. Call this first.",
+        "Returns unread messages, the active thread (decided items, with the record ids they rest on, still open, next step), " +
+        "a few memories behind that thread, and preferences. One section per shared space. Call this first.",
       inputSchema: {
         threadId: z.string().optional().describe("A specific thread; defaults to the most recently updated"),
         space: SPACE,
@@ -247,7 +251,8 @@ export function buildMcpServer(
         "Creates a record, or updates one when id is given. Fields you leave out are kept. " +
         "When updating, pass ifVersion: the version you read. If someone changed it since, nothing is overwritten and you get a conflict back. " +
         "Pass the same idempotencyKey when retrying. Threads hold decided items, still-open items and one next step. " +
-        "When this fact replaces one or more current records, pass supersedes with each id and the version you read. The old records stay as history and drop out of handoff, list and current reads. " +
+        "When a decision rests on records you can read, pass cite with that item's exact text and those record ids. " +
+        "When this fact replaces one or more current records, including suggestions, pass supersedes with each id and the version you read. The old records stay as history and drop out of handoff, list, memories, and citations. " +
         "Writes go to the user's own private context unless you pass a shared space, which you should only do when the user asks to share.",
       inputSchema: {
         space: SPACE,
@@ -267,6 +272,16 @@ export function buildMcpServer(
         decided: z.array(z.string()).optional().describe("Threads only: the full decided list"),
         open: z.array(z.string()).optional().describe("Threads only: the full still-open list"),
         addDecided: z.array(z.string()).optional().describe("Threads only: append items to decided without replacing the whole list"),
+        cite: z
+          .array(
+            z.object({
+              item: z.string().describe("Exact text of a decided item, including one you add in this same call"),
+              sources: z.array(z.string()).max(8).describe("Record ids this decision rests on. Empty clears them"),
+            }),
+          )
+          .max(50)
+          .optional()
+          .describe("Threads only: attach source records to decided items so the next agent can open them"),
         addOpen: z.array(z.string()).optional().describe("Threads only: append items to open without replacing the whole list"),
         removeOpen: z.array(z.string()).optional().describe("Threads only: remove matching items from open"),
         next: z.string().optional().describe("Threads only: one concrete next step"),
@@ -283,7 +298,10 @@ export function buildMcpServer(
     async ({ space, ifVersion, idempotencyKey, confirmedBy, ...fields }) => {
       try {
         const h = pick(space);
-        const result = await (await h.open()).write(fields as RecordInput, { agent: h.agent, ifVersion, idempotencyKey, confirmedBy });
+        // `citations` replaces the whole map and is for restoring a stored thread.
+        // Agents attach evidence with `cite`, one decision at a time.
+        const { citations: _restoreOnly, ...input } = fields as RecordInput;
+        const result = await (await h.open()).write(input, { agent: h.agent, ifVersion, idempotencyKey, confirmedBy });
         if (result.status === "conflict") {
           const replaced = result.conflictOn && result.conflictOn !== result.proposed.id;
           return json({
@@ -307,7 +325,7 @@ export function buildMcpServer(
     {
       title: "Forget a fact, after a preview",
       description:
-        "Hides preferences, memories or threads that are no longer true. Nothing is erased: the record stays in the user's storage and the change is logged, and the user can restore it. " +
+        "Hides preferences, memories or threads that are no longer true, including suggestions from satchel_capture. Nothing is erased: the record stays in the user's storage and the change is logged, and the user can restore it. " +
         "Call this first with no confirm (or confirm: false). The result lists what would be forgotten. " +
         "Call it again with confirm: true and those ids (and expected versions) to hide exactly that set. " +
         "Match by id, or by text that appears in the title or body. A text match without ids is a preview only when it finds more than 50 records. " +
@@ -347,6 +365,34 @@ export function buildMcpServer(
                 : "Nothing matched, so nothing was forgotten."
               : undefined;
         return json({ ...result, ...(note ? { note } : {}), ...(hasShared ? { space: h.id } : {}) });
+      } catch (err) {
+        return fail((err as Error).message);
+      }
+    },
+  );
+
+  server.registerTool(
+    "satchel_capture",
+    {
+      title: "Capture facts from a conversation",
+      description:
+        "Turns a chunk of conversation or notes into a few atomic records, saved as suggestions the user confirms later. " +
+        "Use it when the user stated a preference, decision, name, date, or asked you to remember something, and pass their words rather than your own guess. " +
+        "Nothing is marked confirmed. Each suggestion keeps a short quote of the source text. Facts already saved and still current are not written again. " +
+        "A forgotten or superseded suggestion can be captured again. " +
+        "Writes only to the space you name (the user's own context by default). Private facts are dropped in a shared space and are never copied out of the user's private context. " +
+        "Pass the same idempotencyKey when retrying.",
+      inputSchema: {
+        text: z.string().min(1).max(20_000).describe("The conversation or notes to read, preferably the user's own words"),
+        space: SPACE,
+        idempotencyKey: z.string().optional(),
+      },
+    },
+    async ({ text, space, idempotencyKey }) => {
+      try {
+        const h = pick(space);
+        const result = await captureFacts(await h.open(), { text }, { agent: h.agent, idempotencyKey });
+        return json({ ...captureSummary(result), space: h.id });
       } catch (err) {
         return fail((err as Error).message);
       }
