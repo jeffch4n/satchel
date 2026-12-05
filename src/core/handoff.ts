@@ -1,3 +1,4 @@
+import { quoteFromBody } from "./capture.js";
 import type { ContextRecord, MemoryRecord, MessageRecord, PreferenceRecord, ThreadRecord } from "./types.js";
 
 const STALE_DAYS = 14;
@@ -78,7 +79,9 @@ export function handoffText(
     lines.push("", "About me:");
     for (const p of prefs) {
       const cited = citedIds.has(p.id) ? ` [${p.id}]` : "";
-      let line = `- ${p.title}${cited}${p.body ? `: ${p.body}` : ""}`;
+      const captured = quoteFromBody(p.body);
+      let line = `- ${p.title}${cited}${p.body && !captured ? `: ${p.body}` : ""}`;
+      if (p.status === "suggested" && captured) line += " (suggested, not confirmed yet)";
       if (p.observedAt) {
         const days = (now.getTime() - Date.parse(p.observedAt)) / 86_400_000;
         line += days > STALE_DAYS ? ` (as of ${p.observedAt.slice(0, 10)}, may be stale)` : ` (as of ${p.observedAt.slice(0, 10)})`;
@@ -164,8 +167,11 @@ function scoreMemory(memory: MemoryRecord, want: Set<string>): number {
 function memoryLine(memory: MemoryRecord): string {
   const when = (memory.observedAt ?? memory.updatedAt).slice(0, 10);
   const dated = /^\d{4}-\d{2}-\d{2}$/.test(when) ? `, ${when}` : "";
-  const body = memory.body ? `: ${clip(memory.body)}` : "";
-  return `- ${memory.id} "${memory.title}" (${memory.kind}${dated})${body}`;
+  const captured = quoteFromBody(memory.body);
+  const shown = captured ? clip(captured) : memory.body ? clip(memory.body) : "";
+  const body = shown ? `: ${shown}` : "";
+  const suggested = memory.status === "suggested" && captured ? " (suggested, not confirmed yet)" : "";
+  return `- ${memory.id} "${memory.title}" (${memory.kind}${dated})${body}${suggested}`;
 }
 
 function clip(text: string): string {

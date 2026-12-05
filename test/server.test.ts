@@ -78,7 +78,7 @@ describe("MCP server", () => {
     const client = await connect("grok");
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
-      "satchel_conflicts", "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_send_message", "satchel_spaces", "satchel_wake_setup", "satchel_write",
+      "satchel_capture", "satchel_conflicts", "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_send_message", "satchel_spaces", "satchel_wake_setup", "satchel_write",
     ]);
   });
 
@@ -211,6 +211,32 @@ describe("MCP server", () => {
     })));
     expect(stale.status).toBe("conflict");
     expect(await owner.conflicts()).toHaveLength(1);
+  });
+
+  it("captures suggested records and skips types the agent cannot write", async () => {
+    const { connect, text, owner } = await setup();
+    const client = await connect("grok");
+    const captured = JSON.parse(text(await client.callTool({
+      name: "satchel_capture",
+      arguments: { text: "Remember that the train leaves at 9. I prefer tea.", idempotencyKey: "cap-1" },
+    })));
+    expect(captured.note).toMatch(/confirmed/i);
+    expect(captured.suggested).toEqual([
+      expect.objectContaining({ title: "Train leaves at 9", type: "memory", status: "suggested", sensitivity: "normal" }),
+    ]);
+    expect(captured.suggested[0].quote).toContain("train leaves at 9");
+    expect(captured.skipped).toEqual([
+      expect.objectContaining({ title: "Prefers tea", reason: "No write grant for preference records" }),
+    ]);
+    const saved = (await owner.list(USER)).find((record) => record.title === "Train leaves at 9");
+    expect(saved?.status).toBe("suggested");
+    const again = JSON.parse(text(await client.callTool({
+      name: "satchel_capture",
+      arguments: { text: "Remember that the train leaves at 9.", idempotencyKey: "cap-1" },
+    })));
+    expect(again.suggested).toEqual([]);
+    expect(again.duplicates).toHaveLength(1);
+    expect((await owner.list(USER)).filter((record) => record.title === "Train leaves at 9")).toHaveLength(1);
   });
 
   it("refuses writes outside the agent's grant and unconfirmed confirmations", async () => {

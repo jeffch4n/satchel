@@ -166,6 +166,27 @@ describe("shared spaces", () => {
     expect((await muse("satchel_write", { space: "Home", type: "thread", title: "x", assignee: "Sam" })).text).toContain('No member "Sam"');
   });
 
+  it("captures into the named space and does not copy private facts into it", async () => {
+    const { connect, jeff, home, link } = await household();
+    const muse = await connect("jeff", "muse");
+    const captured = await muse("satchel_capture", {
+      space: "Home",
+      text: "I prefer aisle seats. My passport number is X123456.",
+    });
+    expect(captured.isError).toBe(false);
+    const body = captured.json();
+    expect(body.space).toBe(link.id);
+    expect(body.suggested.map((item: { title: string }) => item.title)).toEqual(["Prefers aisle seats"]);
+    expect(body.suggested[0].status).toBe("suggested");
+    expect(body.skipped.some((item: { reason: string }) => /private/i.test(item.reason))).toBe(true);
+    expect(JSON.stringify(body)).not.toMatch(/X123456/);
+    const shared = await home.list(USER);
+    expect(shared.map((record) => record.title)).toEqual(["Prefers aisle seats"]);
+    expect(shared[0]).toMatchObject({ status: "suggested", sensitivity: "normal" });
+    expect(JSON.stringify(shared)).not.toMatch(/passport|X123456/i);
+    expect((await jeff.list(USER)).map((record) => record.title)).not.toContain("Prefers aisle seats");
+  });
+
   it("keeps private memories, and their ids, out of a shared handoff", async () => {
     const { connect, jeff } = await household();
     const secret = await jeff.write({ type: "memory", title: "Passport scan", body: "secret-number-99", sensitivity: "private" }, { agent: USER });

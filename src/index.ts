@@ -4,6 +4,7 @@ export * from "./core/satchel.js";
 export * from "./core/files.js";
 export * from "./core/fs.js";
 export * from "./core/handoff.js";
+export * from "./core/capture.js";
 export * from "./server/credentials.js";
 export * from "./server/handler.js";
 export * from "./server/connect.js";
