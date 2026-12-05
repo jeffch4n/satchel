@@ -59,7 +59,7 @@ describe("Google Sheets adapter", () => {
     await s.recipients();
     await s.markRead("dots", inbox.map((m) => m.id));
     expect(client.calls.read).toBe(2); // the tabs once, and the log once for the writes
-    expect(client.calls.write).toBe(2); // each message deleted with its log row in one write
+    expect(client.calls.write).toBe(1); // all message deletes and log rows batched into one write
 
     // Without the cache each call reads afresh, but still in one read, and a write is one write.
     client.calls.read = client.calls.write = 0;

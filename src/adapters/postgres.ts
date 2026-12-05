@@ -82,10 +82,22 @@ export class PostgresAdapter implements StorageAdapter {
   }
 
   async setManifest(manifest: Manifest): Promise<void> {
+    const existing = await this.getManifest();
+    if (existing && manifest.manifestVersion !== undefined) {
+      const next: Manifest = { ...manifest, manifestVersion: manifest.manifestVersion + 1 };
+      const res = await this.pool.query(
+        `UPDATE ${this.s}.manifest SET data = $1
+         WHERE id = 1 AND COALESCE((data->>'manifestVersion')::int, 0) = $2`,
+        [next, manifest.manifestVersion],
+      );
+      if (res.rowCount !== 1) throw new VersionConflictError("manifest", manifest.manifestVersion, null);
+      return;
+    }
+    const next: Manifest = { ...manifest, manifestVersion: existing ? (existing.manifestVersion ?? 0) + 1 : (manifest.manifestVersion ?? 1) };
     await this.pool.query(
       `INSERT INTO ${this.s}.manifest (id, data) VALUES (1, $1)
        ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data`,
-      [manifest],
+      [next],
     );
   }
 

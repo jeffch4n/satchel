@@ -413,37 +413,42 @@ export class Satchel {
     const marked: string[] = [];
     const skipped: { id: string; reason: string }[] = [];
     const manifest = await this.storage.getManifest();
-    for (const id of ids) {
-      let done = false;
-      for (let attempt = 0; attempt < 3 && !done; attempt++) {
-        const m = await this.storage.get(id);
-        if (m?.type !== "message" || (agent !== USER && !addressedTo(m, agent))) {
-          skipped.push({ id, reason: "not a message addressed to you" });
-          done = true;
-          break;
+    const run = async () => {
+      for (const id of ids) {
+        let done = false;
+        for (let attempt = 0; attempt < 3 && !done; attempt++) {
+          const m = await this.storage.get(id);
+          if (m?.type !== "message" || (agent !== USER && !addressedTo(m, agent))) {
+            skipped.push({ id, reason: "not a message addressed to you" });
+            done = true;
+            break;
+          }
+          if (m.readBy.includes(agent)) {
+            marked.push(id);
+            done = true;
+            break;
+          }
+          const at = this.clock();
+          const next: MessageRecord = { ...m, readBy: [...m.readBy, agent], version: m.version + 1, updatedAt: at };
+          const event = { at, recordId: id, recordType: "message" as const, agent, version: next.version, idempotencyKey: ulid(), record: next };
+          try {
+            // The last reader deletes it: nobody needs it in storage any more.
+            // The log keeps that final copy, so replies and lookups still work.
+            if (readByAll(next, manifest)) await this.storage.remove(id, m.version, { ...event, action: "delete" });
+            else await this.storage.put(next, m.version, { ...event, action: "update" });
+            marked.push(id);
+            done = true;
+          } catch (err) {
+            if (!(err instanceof VersionConflictError)) throw err;
+            (this.storage as { invalidateCache?: () => void }).invalidateCache?.();
+          }
         }
-        if (m.readBy.includes(agent)) {
-          marked.push(id);
-          done = true;
-          break;
-        }
-        const at = this.clock();
-        const next: MessageRecord = { ...m, readBy: [...m.readBy, agent], version: m.version + 1, updatedAt: at };
-        const event = { at, recordId: id, recordType: "message" as const, agent, version: next.version, idempotencyKey: ulid(), record: next };
-        try {
-          // The last reader deletes it: nobody needs it in storage any more.
-          // The log keeps that final copy, so replies and lookups still work.
-          if (readByAll(next, manifest)) await this.storage.remove(id, m.version, { ...event, action: "delete" });
-          else await this.storage.put(next, m.version, { ...event, action: "update" });
-          marked.push(id);
-          done = true;
-        } catch (err) {
-          if (!(err instanceof VersionConflictError)) throw err;
-          (this.storage as { invalidateCache?: () => void }).invalidateCache?.();
-        }
+        if (!done) skipped.push({ id, reason: "busy; try again" });
       }
-      if (!done) skipped.push({ id, reason: "busy; try again" });
-    }
+    };
+    const batcher = this.storage as { runBatch?: <T>(fn: () => Promise<T>) => Promise<T> };
+    if (ids.length > 1 && batcher.runBatch) await batcher.runBatch(run);
+    else await run();
     return { marked, skipped };
   }
 
