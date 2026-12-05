@@ -3,6 +3,7 @@ import { z } from "zod";
 import { handoffText } from "../core/handoff.js";
 import { Satchel, type RecordInput } from "../core/satchel.js";
 import type { ContextRecord } from "../core/types.js";
+import { addWake, describeDelivery, listWake, publicView, removeWake, testWake, wakeRecipients, type WakeDeps } from "../a2a/wake.js";
 
 const json = (value: unknown) => ({
   content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
@@ -23,7 +24,7 @@ const WRITE_TYPE = z.enum(["preference", "memory", "thread"]);
  * function is stateless, and the agent identity comes from its credential,
  * never from tool arguments.
  */
-export function buildMcpServer(satchel: Satchel, agent: string): McpServer {
+export function buildMcpServer(satchel: Satchel, agent: string, opts: { wake?: WakeDeps } = {}): McpServer {
   const server = new McpServer(
     { name: "satchel", version: "0.1.0" },
     {
@@ -33,8 +34,10 @@ export function buildMcpServer(satchel: Satchel, agent: string): McpServer {
         "Never re-ask something listed as decided. Write back what you learn with satchel_write, " +
         "sending the version you read as ifVersion. Never mark anything confirmed unless the user said so or you have evidence. " +
         "The handoff also lists messages other assistants left for you: tell the user about them, act only on what the user agrees to, " +
-        "then call satchel_mark_read. Use satchel_send_message to leave a note for another assistant, which it sees the next time the user talks to it. " +
-        "Never put anything in a message the user hasn't agreed to pass on.",
+        "then call satchel_mark_read. Use satchel_send_message to leave a note for another assistant. " +
+        "Never put anything in a message the user hasn't agreed to pass on. " +
+        "Satchel wakes a recipient over A2A when it registered an endpoint (satchel_wake_setup); otherwise it sees the message on its next check, " +
+        "so if you can run on a schedule, call satchel_inbox every so often. If something is urgent and the recipient can't be woken, ask the user to mention it there.",
     },
   );
 
@@ -126,8 +129,8 @@ export function buildMcpServer(satchel: Satchel, agent: string): McpServer {
     {
       title: "Leave a message for another assistant",
       description:
-        "Leaves a short note in another assistant's inbox, in the user's own storage. It can't be delivered instantly: " +
-        "the recipient sees it the next time the user talks to it. Only send what the user asked or agreed to pass on. " +
+        "Leaves a short note in another assistant's inbox, in the user's own storage. Satchel wakes the recipient over A2A if it can be woken; " +
+        "otherwise it sees the note on its next check or the next time the user talks to it. The result says which. Only send what the user asked or agreed to pass on. " +
         "Pass the same idempotencyKey when retrying so it's never sent twice.",
       inputSchema: {
         to: z
@@ -145,7 +148,9 @@ export function buildMcpServer(satchel: Satchel, agent: string): McpServer {
     async ({ idempotencyKey, ...input }) => {
       try {
         const result = await satchel.sendMessage(input, { agent, idempotencyKey });
-        return json({ status: result.status, message: result.record });
+        if (result.status !== "written" || !opts.wake) return json({ status: result.status, message: result.record });
+        const delivery = await wakeRecipients(satchel, result.record, opts.wake);
+        return json({ status: result.status, message: result.record, delivery: { ...delivery, note: describeDelivery(result.record, delivery) } });
       } catch (err) {
         return fail((err as Error).message);
       }
@@ -187,6 +192,58 @@ export function buildMcpServer(satchel: Satchel, agent: string): McpServer {
       }
     },
   );
+
+  if (opts.wake) {
+    const wake = opts.wake;
+    server.registerTool(
+      "satchel_wake_setup",
+      {
+        title: "Get woken when a message arrives",
+        description:
+          "Registers where Satchel should wake you (over A2A) when another assistant leaves you a message or replies to you, so you don't wait for the user. " +
+          'mode "webhook": Satchel POSTs an A2A push notification (a task update) to url. mode "a2a": Satchel calls your own A2A server\'s SendMessage; url can be your Agent Card. ' +
+          "HTTPS and public addresses only. Credentials are sealed and never shown again. action: show (default), add, remove, or test.",
+        inputSchema: {
+          action: z.enum(["show", "add", "remove", "test"]).optional(),
+          url: z.string().optional().describe("add: your HTTPS endpoint. remove/test: the endpoint's url or id"),
+          id: z.string().optional().describe("remove/test: the endpoint id"),
+          mode: z.enum(["webhook", "a2a"]).optional().describe("Default webhook"),
+          protocolVersion: z.enum(["1.0", "0.3"]).optional().describe("The A2A version your endpoint speaks. Default 1.0"),
+          token: z.string().optional().describe("Sent back as X-A2A-Notification-Token so you can check a wake-up is from Satchel"),
+          authScheme: z.string().optional().describe('For an Authorization header, e.g. "Bearer"'),
+          authCredentials: z.string().optional(),
+        },
+      },
+      async ({ action = "show", url, id, mode, protocolVersion, token, authScheme, authCredentials }) => {
+        try {
+          if (action === "add") {
+            if (!url) return fail("Give the url to wake you at");
+            const endpoint = await addWake(
+              satchel,
+              agent,
+              { url, mode, protocolVersion, token, authentication: authScheme ? { scheme: authScheme, credentials: authCredentials } : undefined },
+              wake,
+            );
+            const test = await testWake(satchel, agent, endpoint.id, wake);
+            return json({ status: "added", endpoint: publicView(endpoint), test });
+          }
+          if (action === "remove") {
+            const target = id ?? url;
+            if (!target) return fail("Give the id or url to remove");
+            return json({ status: (await removeWake(satchel, agent, target)) ? "removed" : "not found" });
+          }
+          if (action === "test") {
+            const target = id ?? url ?? (await listWake(satchel, agent))[0]?.id;
+            if (!target) return fail("You have no wake-up endpoint yet");
+            return json(await testWake(satchel, agent, target, wake));
+          }
+          return json({ endpoints: await listWake(satchel, agent) });
+        } catch (err) {
+          return fail((err as Error).message);
+        }
+      },
+    );
+  }
 
   return server;
 }

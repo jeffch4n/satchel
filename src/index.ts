@@ -18,3 +18,7 @@ export {
   HEADERS,
   type SheetsClient,
 } from "./adapters/sheets.js";
+export * from "./a2a/model.js";
+export * from "./a2a/card.js";
+export * from "./a2a/wake.js";
+export { handleA2ARequest } from "./a2a/handler.js";

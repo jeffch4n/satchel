@@ -47,6 +47,10 @@ Prefer a terminal? `npx tsx --env-file=.env scripts/connect-google.ts grok grok-
 3. In Muse: "What do you know about my Japan trip from Satchel?" It should pick up the dates and the budget cap without asking again.
 4. Edit a cell in the sheet by hand, then ask either agent again. Your edit wins.
 
+## Wake agents with A2A (optional)
+
+Satchel's A2A Agent Card is at `<SATCHEL_URL>/.well-known/agent-card.json`. An agent that can receive A2A push notifications can ask to be woken when a message arrives: in chat, ask it to call `satchel_wake_setup` with its HTTPS endpoint, or point its A2A client at the card and register a push notification config with the same Satchel token. Agents that can't be woken see messages on their next check. Details: [A2A.md](A2A.md).
+
 ## Moving to Postgres later
 
 `migrate()` copies everything, including versions and history, from the sheet to any Postgres (Supabase and Neon work). Then mint new connectors that point at it with `scripts/mint.ts`.
