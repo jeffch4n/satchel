@@ -1,10 +1,11 @@
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { auth as googleAuth } from "@googleapis/sheets";
 import type { StorageAdapter } from "../core/adapter.js";
+import type { Manifest } from "../core/types.js";
 import { Satchel } from "../core/satchel.js";
 import { PostgresAdapter } from "../adapters/postgres.js";
 import { GoogleSheetsClient, SheetsAdapter } from "../adapters/sheets.js";
-import { InvalidCredentialError, openCredential, openTarget, parseKey, type StorageTarget } from "./credentials.js";
+import { credentialProblem, InvalidCredentialError, openCredential, openTarget, parseKey, type StorageTarget } from "./credentials.js";
 import { buildMcpServer, type SpaceHandle } from "./tools.js";
 
 export interface OpenedStorage {
@@ -75,7 +76,10 @@ export async function handleMcpRequest(req: Request, deps: HandlerDeps): Promise
   const opened: OpenedStorage[] = [storage];
   try {
     const satchel = new Satchel(storage.adapter);
-    const shared = await sharedSpaces(satchel, cred.agent, deps, opened);
+    const manifest = await satchel.storage.getManifest();
+    const problem = credentialProblem(cred, manifest);
+    if (problem) return unauthorized(problem);
+    const shared = sharedSpaces(manifest, cred.agent, deps, opened);
     const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless
@@ -97,13 +101,12 @@ export async function handleMcpRequest(req: Request, deps: HandlerDeps): Promise
  * opens only if a tool call needs it, with this member's own access for that
  * space, so one space's credentials can never reach another.
  */
-async function sharedSpaces(
-  priv: Satchel,
+function sharedSpaces(
+  manifest: Manifest | null,
   agent: string,
   deps: HandlerDeps,
   opened: OpenedStorage[],
-): Promise<SpaceHandle[]> {
-  const manifest = await priv.storage.getManifest();
+): SpaceHandle[] {
   const memberId = manifest?.owner?.memberId;
   if (!memberId || !manifest?.spaces?.length) return [];
   return manifest.spaces.map((link) => {

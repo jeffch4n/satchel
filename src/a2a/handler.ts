@@ -1,7 +1,7 @@
 import { ALL_AGENTS, Satchel, ValidationError, AccessDeniedError } from "../core/satchel.js";
 import type { MessageRecord } from "../core/types.js";
 import { credentialFrom, type HandlerDeps } from "../server/handler.js";
-import { InvalidCredentialError, openCredential } from "../server/credentials.js";
+import { credentialProblem, InvalidCredentialError, openCredential } from "../server/credentials.js";
 import {
   contextOf,
   parseState,
@@ -132,6 +132,8 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
     const op = METHODS[body.method];
     if (!op) throw new RpcError(E.methodNotFound, "Method not found");
     const satchel = new Satchel(storage.adapter);
+    const problem = credentialProblem(cred, await satchel.storage.getManifest());
+    if (problem) return unauthorized(problem);
     const wake: WakeDeps = { key: deps.key, fetch: deps.fetch, resolve: deps.resolve };
     const result = await run(op, obj(body.params) ?? {}, { satchel, agent: cred.agent, v, wake });
     return rpc(id, { result }, v);

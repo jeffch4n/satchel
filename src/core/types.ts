@@ -108,6 +108,12 @@ export interface AgentGrant {
   /** Record types the agent may write. */
   write: RecordType[];
   /**
+   * The id of this agent's current key. Keys minted for another id stop
+   * working, so replacing a key retires the old one. Absent on grants made
+   * before keys could be replaced; any key for the agent works then.
+   */
+  tokenId?: string;
+  /**
    * Where to wake this agent when a message arrives for it (A2A). Optional:
    * an agent without one checks its inbox on a schedule or when the user
    * next talks to it.

@@ -1,3 +1,4 @@
+import type { Manifest } from "../core/types.js";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 
 /**
@@ -16,6 +17,8 @@ export interface AgentCredential {
   storage: StorageTarget;
   /** Issued at, ISO 8601. */
   iat: string;
+  /** Key id; must match the grant's tokenId when the grant has one. */
+  kid?: string;
 }
 
 const PREFIX = "sat1_";
@@ -85,4 +88,19 @@ export function openCredential(token: string, key: Buffer): AgentCredential {
   const cred = openJson<AgentCredential>(token, key, PREFIX);
   if (!cred || cred.v !== 1 || !cred.agent || !cred.storage) throw new InvalidCredentialError();
   return cred;
+}
+
+/**
+ * Why a credential no longer works against this manifest, or null if it
+ * does: the agent was disconnected, or its key was replaced.
+ */
+export function credentialProblem(cred: AgentCredential, manifest: Manifest | null): string | null {
+  // Shared-space manifests carry member grants; only a private Satchel lists agents by name.
+  if (!manifest || manifest.space?.kind === "shared") return null;
+  const grant = manifest.grants.find((g) => g.agent === cred.agent);
+  if (!grant) return `"${cred.agent}" was disconnected from this Satchel. Reconnect it from your Satchel page.`;
+  if (grant.tokenId && grant.tokenId !== cred.kid) {
+    return `This key for "${cred.agent}" was replaced. Copy the new one from your Satchel page.`;
+  }
+  return null;
 }
