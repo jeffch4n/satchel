@@ -101,3 +101,6 @@ ol li, ul li { margin: 4px 0; }
   .top nav { gap: 14px; }
   .top nav .hide-sm { display: none; }
 }
+
+/* Privacy policy and terms: the docs layout without the sidebar */
+.docs.legal { grid-template-columns: minmax(0, 1fr); }
