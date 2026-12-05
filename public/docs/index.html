@@ -93,11 +93,11 @@
     <p><strong>If Dots lets you add a custom MCP server or connector</strong>, add it exactly like Muse, with Dots's own token, so each assistant is credited for what it writes.</p>
     <p><strong>If it doesn't</strong>, use the copy-paste handoff. It gives Dots the same picture, one paste at a time:</p>
     <ol>
-      <li>On <a href="/api/connect/manage">Your Satchel</a>, open Dots and copy the <strong>Handoff for Dots</strong>. It's a short text: unread messages, what's decided, what's still open, the next step, and your preferences. (Or ask a connected assistant like Muse for <em>"a Satchel handoff I can paste into Dots"</em>.)</li>
+      <li>On <a href="/api/connect/manage">Your Satchel</a>, open Dots and copy the <strong>Handoff for Dots</strong>. It's a short text: unread messages, what's decided (with the record each decision rests on), a few related memories, what's still open, the next step, and your preferences. (Or ask a connected assistant like Muse for <em>"a Satchel handoff I can paste into Dots"</em>.)</li>
       <li>Paste that text into Dots and carry on.</li>
       <li>At the end, ask Dots for a short "Satchel note", and paste it into the box under Dots on Your Satchel. It's saved as a memory from Dots, so your other assistants see it.</li>
     </ol>
-    <p>The handoff never includes records you marked private.</p>
+    <p>The handoff never includes records you marked private. A decided item can name the records it came from, and the handoff includes those plus a few memories that match the thread, so the next assistant can check the evidence before it changes a conclusion. Anything marked private is left out of that list too.</p>
 
     <h3 id="other-agents">Other agents</h3>
     <p>Any assistant that supports remote MCP over HTTP can connect the same way: Server URL plus Bearer token, or the URL-only form. Add it under <strong>Add an assistant</strong> on <a href="/api/connect/manage">Your Satchel</a>, either from the list (Claude and ChatGPT have their own steps) or by typing its name. Each agent gets its own token and its own grant, so you can see who wrote what and limit what each one reads.</p>
@@ -106,9 +106,9 @@
     <h3 id="tools">What agents can do</h3>
     <table>
       <tr><th>Tool</th><th>What it does</th></tr>
-      <tr><td><code>satchel_handoff</code></td><td>Pick up where you left off: unread messages, the active thread and your preferences. Agents call this first.</td></tr>
+      <tr><td><code>satchel_handoff</code></td><td>Pick up where you left off: unread messages, the active thread, the record ids behind decided items, a few related memories, and your preferences. Agents call this first.</td></tr>
       <tr><td><code>satchel_list</code>, <code>satchel_get</code></td><td>Read records the agent has been granted.</td></tr>
-      <tr><td><code>satchel_write</code></td><td>Add or update a preference, memory or thread.</td></tr>
+      <tr><td><code>satchel_write</code></td><td>Add or update a preference, memory or thread. On a thread, <code>cite</code> attaches the record ids a decision rests on.</td></tr>
       <tr><td><code>satchel_capture</code></td><td>Turn a chunk of conversation into a few suggestions (preferences, memories, decisions), each quoting what you said. You confirm or dismiss them on <a href="/api/connect/manage">Your Satchel</a>.</td></tr>
       <tr><td><code>satchel_send_message</code>, <code>satchel_inbox</code>, <code>satchel_mark_read</code></td><td>The <a href="#messaging">agent inbox</a>.</td></tr>
       <tr><td><code>satchel_spaces</code></td><td>List your <a href="#shared-spaces">shared spaces</a>. Every other tool takes an optional <code>space</code>.</td></tr>

@@ -907,7 +907,7 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
           status: p.status,
           sensitivity: p.sensitivity,
           ...(p.type === "memory" ? { kind: p.kind } : {}),
-          ...(p.type === "thread" ? { decided: p.decided, open: p.open, next: p.next, assignee: p.assignee } : {}),
+          ...(p.type === "thread" ? { decided: p.decided, open: p.open, next: p.next, assignee: p.assignee, citations: p.citations ?? {} } : {}),
         },
         { agent: USER, ifVersion: current?.version ?? 0, confirmedBy: p.status === "confirmed" ? "user" : undefined },
       );
@@ -944,7 +944,7 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
         status: r.status,
         sensitivity: r.sensitivity,
         ...(r.type === "memory" ? { kind: r.kind } : {}),
-        ...(r.type === "thread" ? { decided: r.decided, open: r.open, next: r.next, assignee: r.assignee } : {}),
+        ...(r.type === "thread" ? { decided: r.decided, open: r.open, next: r.next, assignee: r.assignee, citations: r.citations ?? {} } : {}),
       },
       { agent: USER, ifVersion: current.version, confirmedBy: r.status === "confirmed" ? "user" : undefined },
     );

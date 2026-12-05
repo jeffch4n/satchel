@@ -243,4 +243,28 @@ describe("deterministic capture", () => {
     expect((await satchel.get(USER, ids[0]))?.status).toBe("confirmed");
     expect(await satchel.get(USER, plain.record.id)).toBeTruthy();
   });
+
+  it("lets a decision cite a captured memory, and the handoff marks it unconfirmed", async () => {
+    const satchel = await fresh();
+    const captured = await captureFacts(satchel, { text: "Remember that the train leaves at 9." }, { agent: USER, ...NO_LLM });
+    const item = captured.items[0];
+    if (item.status !== "suggested") throw new Error("expected a suggestion");
+    const thread = await satchel.write(
+      {
+        type: "thread",
+        title: "Getting there",
+        decided: ["Take the 9am train"],
+        cite: [{ item: "Take the 9am train", sources: [item.record.id] }],
+        next: "Buy the ticket",
+      },
+      { agent: USER },
+    );
+    if (thread.status !== "written" || thread.record.type !== "thread") throw new Error("expected a thread");
+    expect(thread.record.citations).toEqual({ "Take the 9am train": [item.record.id] });
+    const text = handoffText(await satchel.list(USER));
+    expect(text).toContain(`Take the 9am train [${item.record.id}]`);
+    expect(text).toContain("Train leaves at 9");
+    expect(text).toContain("suggested, not confirmed yet");
+    expect(text).not.toContain("Captured:");
+  });
 });

@@ -104,7 +104,8 @@ export function buildMcpServer(
       instructions:
         "Satchel is the user's own shared context across their AI assistants. " +
         "Call satchel_handoff at the start of a task to pick up where the user left off. " +
-        "Never re-ask something listed as decided. Write back what you learn with satchel_write, " +
+        "Never re-ask something listed as decided. A bracketed id is a record that decision rests on: open it with satchel_get before you replace the item, and when you decide something, cite those records. " +
+        "Write back what you learn with satchel_write, " +
         "sending the version you read as ifVersion. When the user states a preference, decision, name, date, or something to remember, " +
         "call satchel_capture with their words so it is not lost if you forget satchel_write. " +
         "Captured records stay suggested until the user confirms them. Never mark anything confirmed unless the user said so or you have evidence. " +
@@ -150,8 +151,8 @@ export function buildMcpServer(
     {
       title: "Pick up where the user left off",
       description:
-        "Returns unread messages for you, a short summary of the user's active thread (decided, still open, next step) and their preferences, " +
-        "with one section per shared space. Call this first.",
+        "Returns unread messages, the active thread (decided items, with the record ids they rest on, still open, next step), " +
+        "a few memories behind that thread, and preferences. One section per shared space. Call this first.",
       inputSchema: {
         threadId: z.string().optional().describe("A specific thread; defaults to the most recently updated"),
         space: SPACE,
@@ -221,6 +222,7 @@ export function buildMcpServer(
         "Creates a record, or updates one when id is given. Fields you leave out are kept. " +
         "When updating, pass ifVersion: the version you read. If someone changed it since, nothing is overwritten and you get a conflict back. " +
         "Pass the same idempotencyKey when retrying. Threads hold decided items, still-open items and one next step. " +
+        "When a decision rests on records you can read, pass cite with that item's exact text and those record ids. " +
         "Writes go to the user's own private context unless you pass a shared space, which you should only do when the user asks to share.",
       inputSchema: {
         space: SPACE,
@@ -240,6 +242,16 @@ export function buildMcpServer(
         decided: z.array(z.string()).optional().describe("Threads only: the full decided list"),
         open: z.array(z.string()).optional().describe("Threads only: the full still-open list"),
         addDecided: z.array(z.string()).optional().describe("Threads only: append items to decided without replacing the whole list"),
+        cite: z
+          .array(
+            z.object({
+              item: z.string().describe("Exact text of a decided item, including one you add in this same call"),
+              sources: z.array(z.string()).max(8).describe("Record ids this decision rests on. Empty clears them"),
+            }),
+          )
+          .max(50)
+          .optional()
+          .describe("Threads only: attach source records to decided items so the next agent can open them"),
         addOpen: z.array(z.string()).optional().describe("Threads only: append items to open without replacing the whole list"),
         removeOpen: z.array(z.string()).optional().describe("Threads only: remove matching items from open"),
         next: z.string().optional().describe("Threads only: one concrete next step"),
@@ -251,7 +263,10 @@ export function buildMcpServer(
     async ({ space, ifVersion, idempotencyKey, confirmedBy, ...fields }) => {
       try {
         const h = pick(space);
-        const result = await (await h.open()).write(fields as RecordInput, { agent: h.agent, ifVersion, idempotencyKey, confirmedBy });
+        // `citations` replaces the whole map and is for restoring a stored thread.
+        // Agents attach evidence with `cite`, one decision at a time.
+        const { citations: _restoreOnly, ...input } = fields as RecordInput;
+        const result = await (await h.open()).write(input, { agent: h.agent, ifVersion, idempotencyKey, confirmedBy });
         if (result.status === "conflict") {
           return json({
             status: "conflict",
