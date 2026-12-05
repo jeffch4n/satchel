@@ -506,12 +506,13 @@ async function callback(req: Request, deps: OAuthDeps): Promise<Response> {
   }
   const { id, label } = agentFromName(client.name);
   let spreadsheetId: string;
+  let satchel: Satchel;
   try {
-    ({ spreadsheetId } = await connectAgents(google, [{ id, label }]));
+    ({ spreadsheetId, satchel } = await connectAgents(google, [{ id, label }], deps));
   } catch {
     return redirectClient(txn, { error: "server_error", error_description: "Couldn't open your Satchel. Try again." });
   }
-  const manifest = await google.openSheet(spreadsheetId).getManifest();
+  const manifest = await satchel.manifest();
   const grant = manifest?.grants.find((g) => g.agent === id);
   if (!grant) return redirectClient(txn, { error: "server_error", error_description: "Couldn't connect this assistant." });
   const authCode = sealJson(

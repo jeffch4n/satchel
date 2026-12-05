@@ -4,6 +4,7 @@ import type { MessageRecord } from "../core/types.js";
 import { bearerChallenge, busy, credentialFrom, publicOrigin, redactSecrets, tokenOrigins, type HandlerDeps } from "../server/handler.js";
 import { StorageBusyError } from "../adapters/sheets.js";
 import { accessProblem, credentialProblem, InvalidCredentialError, openCredential } from "../server/credentials.js";
+import { followMove } from "../server/move.js";
 import {
   contextOf,
   parseState,
@@ -134,13 +135,15 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
   }
 
   let v: A2AVersion | undefined;
-  const storage = await deps.openStorage(cred.storage);
+  let storage = await deps.openStorage(cred.storage);
   try {
     v = versionOf(req, body.method);
     const op = METHODS[body.method];
     if (!op) throw new RpcError(E.methodNotFound, "Method not found");
+    const followed = await followMove(storage, { key: deps.key, open: deps.openStorage });
+    storage = followed.storage;
     const satchel = new Satchel(storage.adapter);
-    const problem = credentialProblem(cred, await satchel.storage.getManifest());
+    const problem = credentialProblem(cred, followed.manifest);
     if (problem) return deny(problem, "invalid_token");
     const wake: WakeDeps = { key: deps.key, fetch: deps.fetch, resolve: deps.resolve };
     const result = await run(op, obj(body.params) ?? {}, { satchel, agent: cred.agent, v, wake });

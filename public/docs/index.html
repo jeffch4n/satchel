@@ -195,7 +195,16 @@
     </ul>
 
     <h2 id="postgres">Moving to Postgres</h2>
-    <p>The sheet is a fine place to start. When you want a real database, Satchel's <code>migrate()</code> copies everything, versions and history included, to any Postgres (Supabase and Neon work). Then mint new connectors pointing at it with <code>scripts/mint.ts</code> and paste them into your assistants. Nothing is lost, and you can export to plain files (Markdown and JSONL) at any point.</p>
+    <p>The sheet is a fine place to start. When you want a real database, move everything to your own Postgres (Supabase and Neon work) in one step from <a href="/api/connect/manage">Your Satchel</a>:</p>
+    <ol>
+      <li>Under <strong>Storage</strong>, open <strong>Move to Postgres or Supabase</strong>.</li>
+      <li>Paste your database's connection URL, with its password in it. On Supabase: <strong>Connect</strong>, then <strong>Session pooler</strong>, then copy the URI. (Supabase's direct connection doesn't work from Satchel's server.)</li>
+      <li>Press <strong>Move my Satchel</strong>. It takes under a minute.</li>
+    </ol>
+    <p>Everything comes along: preferences, memories, threads, messages and who has read them, and the full history. While the copy runs, your assistants are asked to wait a few seconds, so nothing written in the meantime is lost.</p>
+    <p><strong>Your assistants keep their keys.</strong> The old sheet now points to your database, so existing keys keep working without any change. The keys shown on Your Satchel after the move go straight to the database and answer a little faster; paste them in whenever it suits you. Your sheet stays in your Drive as a backup, frozen at the move: edits to it are no longer read.</p>
+    <p><strong>Shared spaces</strong> move the same way: the space's owner uses <strong>Move this space to Postgres</strong> under Storage. Every other member gets their own database login automatically, and their assistants follow the move on their next request. Nobody has to join again. The owner's database login needs permission to create logins (on Supabase, the <code>postgres</code> user has it).</p>
+    <p>You can always export to plain files (Markdown and JSONL), from either backend.</p>
 
     <h2 id="self-hosting">Self-hosting</h2>
     <p>Prefer not to rely on the hosted server? Run your own. It's one serverless deployment on Vercel, and it still stores nothing itself.</p>

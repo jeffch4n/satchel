@@ -80,6 +80,12 @@ export class MemoryAdapter implements StorageAdapter {
     this.log.push(...log.map(clone));
   }
 
+  async clear(): Promise<void> {
+    this.manifest = null;
+    this.records.clear();
+    this.log = [];
+  }
+
   private seen(key: string): boolean {
     return this.log.some((e) => e.idempotencyKey === key);
   }

@@ -17,6 +17,7 @@ import { PostgresAdapter } from "../src/adapters/postgres.js";
 import { Satchel } from "../src/core/satchel.js";
 import { openCredential, openTarget, parseKey } from "../src/server/credentials.js";
 import { depsFromEnv } from "../src/server/handler.js";
+import { followMove } from "../src/server/move.js";
 import { createPostgresMember, createSpace, dropPostgresMember, joinSpace, leaveSpace } from "../src/server/spaces.js";
 
 const [command, ...args] = process.argv.slice(2);
@@ -27,7 +28,10 @@ const closers: (() => Promise<void>)[] = [];
 const own = async (credential: string) => {
   const opened = await deps.openStorage(openCredential(credential, key).storage);
   if (opened.close) closers.push(opened.close);
-  return new Satchel(opened.adapter);
+  // A Satchel that moved (e.g. Sheet to Postgres) is followed to its new home.
+  const { storage } = await followMove(opened, { key, open: deps.openStorage });
+  if (storage.close && storage !== opened) closers.push(storage.close);
+  return new Satchel(storage.adapter);
 };
 const pgSpace = (url: string, schema: string) => {
   const adapter = new PostgresAdapter({ connection: url, schema });
@@ -88,14 +92,15 @@ try {
       const member = sm.members?.find((m) => m.memberId === who || m.name.toLowerCase() === who.toLowerCase());
       if (!member) throw new Error(`No member "${who}"`);
       await space.removeMember(member.memberId);
-      if (target.kind === "postgres" && role) {
+      const dbRole = role ?? member.dbRole;
+      if (target.kind === "postgres" && dbRole) {
         const pool = new pg.Pool({ connectionString: target.url });
         closers.push(() => pool.end());
-        await dropPostgresMember({ schema: target.schema!, role, query: (sql) => pool.query(sql) });
+        await dropPostgresMember({ schema: target.schema!, role: dbRole, query: (sql) => pool.query(sql) });
       }
       console.log(
         `Removed ${member.name}. ` +
-          (target.kind === "google-sheets" ? "Also remove them from the sheet's sharing in Google Drive." : role ? "Their database login is gone." : "Pass their db role to drop their login too."),
+          (target.kind === "google-sheets" ? "Also remove them from the sheet's sharing in Google Drive." : dbRole ? "Their database login is gone." : "Pass their db role to drop their login too."),
       );
       break;
     }

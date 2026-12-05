@@ -252,7 +252,7 @@ a{color:var(--accent)}
 .pick:has(input:checked){border-color:var(--accent);background:var(--accent-soft);box-shadow:0 0 0 1px var(--accent)}
 .pick input{margin-top:4px;accent-color:var(--accent)}.pick small{display:block;color:var(--muted);font-size:13px}
 .label,label[for]{display:block;color:var(--muted);font-size:14px;margin-top:14px;font-weight:500}
-input[type=text],input:not([type]),input[type=email],textarea{display:block;width:100%;font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:inherit;margin-top:4px}
+input[type=text],input:not([type]),input[type=email],input[type=password],textarea{display:block;width:100%;font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:inherit;margin-top:4px}
 textarea{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical}
 button{position:relative;display:inline-flex;align-items:center;gap:9px;font:inherit;font-size:14.5px;padding:10px 22px 10px 14px;border-radius:7px 24px 24px 7px;border:1.5px solid var(--strap-edge);background:var(--strap-bg);color:var(--strap-fg);cursor:pointer;font-weight:600;box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 2.5px 0 var(--strap-edge);transition:transform 110ms ease,box-shadow 110ms ease}
 button::before{content:"";width:10px;height:10px;border-radius:50%;background:radial-gradient(circle at 35% 30%,var(--brass-hi),var(--brass) 56%,#7a4e12 100%);box-shadow:inset 0 1px 1px rgba(255,255,255,.7),0 1px 2px rgba(0,0,0,.4);flex-shrink:0}
