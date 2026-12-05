@@ -2,12 +2,13 @@ import {
   StoreNotEmptyError,
   VersionConflictError,
   type PutResult,
+  type RecordWrite,
   type SearchHit,
   type SearchOptions,
   type StorageAdapter,
 } from "../core/adapter.js";
 import { keywordSearch } from "../core/recall.js";
-import type { ContextRecord, LogEvent, Manifest, RecordType } from "../core/types.js";
+import { isCurrent, type ContextRecord, type LogEvent, type Manifest, type RecordType } from "../core/types.js";
 
 const clone = <T>(value: T): T => structuredClone(value);
 
@@ -40,7 +41,7 @@ export class MemoryAdapter implements StorageAdapter {
 
   /** Keyword match. There is no index; the store is already in memory. */
   async search(query: string, opts: SearchOptions): Promise<SearchHit[]> {
-    return keywordSearch(await this.list(), query, opts);
+    return keywordSearch((await this.list()).filter(isCurrent), query, opts);
   }
 
   async get(id: string): Promise<ContextRecord | null> {
@@ -49,13 +50,20 @@ export class MemoryAdapter implements StorageAdapter {
   }
 
   async put(record: ContextRecord, ifVersion: number, event: LogEvent): Promise<PutResult> {
-    if (this.seen(event.idempotencyKey)) {
-      return { record: clone(this.records.get(record.id) ?? record), replayed: true };
-    }
-    this.checkVersion(record.id, ifVersion);
-    this.records.set(record.id, clone(record));
-    this.log.push(clone(event));
+    const { replayed } = await this.apply([{ record, ifVersion, event }]);
+    if (replayed) return { record: clone(this.records.get(record.id) ?? record), replayed: true };
     return { record: clone(record), replayed: false };
+  }
+
+  async apply(writes: RecordWrite[]): Promise<{ replayed: boolean }> {
+    if (!writes.length) return { replayed: false };
+    if (this.seen(writes[0].event.idempotencyKey)) return { replayed: true };
+    for (const w of writes) this.checkVersion(w.record.id, w.ifVersion, w.record.type);
+    for (const w of writes) {
+      this.records.set(w.record.id, clone(w.record));
+      this.log.push(clone(w.event));
+    }
+    return { replayed: false };
   }
 
   async remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {
@@ -90,9 +98,9 @@ export class MemoryAdapter implements StorageAdapter {
     return this.log.some((e) => e.idempotencyKey === key);
   }
 
-  private checkVersion(id: string, ifVersion: number): void {
+  private checkVersion(id: string, ifVersion: number, type?: ContextRecord["type"]): void {
     const current = this.records.get(id) ?? null;
-    if ((current?.version ?? 0) !== ifVersion) {
+    if ((current?.version ?? 0) !== ifVersion || (type && current && current.type !== type)) {
       throw new VersionConflictError(id, ifVersion, current && clone(current));
     }
   }

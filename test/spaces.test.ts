@@ -167,6 +167,31 @@ describe("shared spaces", () => {
     expect((await muse("satchel_write", { space: "Home", type: "thread", title: "x", assignee: "Sam" })).text).toContain('No member "Sam"');
   });
 
+  it("forgets only in the space you name", async () => {
+    const { connect, jeff, home } = await household();
+    const muse = await connect("jeff", "muse");
+    const priv = (await muse("satchel_write", { type: "memory", title: "Shared phrase", body: "private copy" })).json();
+    const shared = (await muse("satchel_write", { space: "Home", type: "memory", title: "Shared phrase", body: "home copy" })).json();
+
+    const own = (await muse("satchel_forget", { query: "Shared phrase" })).json();
+    expect(own.status).toBe("preview");
+    expect(own.matches.map((m: { body: string }) => m.body)).toEqual(["private copy"]);
+    const inHome = (await muse("satchel_forget", { space: "Home", query: "Shared phrase" })).json();
+    expect(inHome.matches.map((m: { body: string }) => m.body)).toEqual(["home copy"]);
+
+    const forgotten = (await muse("satchel_forget", {
+      space: "Home",
+      ids: [shared.record.id],
+      confirm: true,
+      expected: [{ id: shared.record.id, ifVersion: shared.record.version }],
+    })).json();
+    expect(forgotten.status).toBe("forgotten");
+    expect((await jeff.list(USER)).map((r) => r.body)).toContain("private copy");
+    expect((await home.list(USER)).map((r) => r.title)).not.toContain("Shared phrase");
+    expect(await home.storage.get(shared.record.id)).toMatchObject({ forgottenBy: expect.stringMatching(/\/muse$/) });
+    expect(priv.record.id).not.toBe(shared.record.id);
+  });
+
   it("captures into the named space and does not copy private facts into it", async () => {
     const { connect, jeff, home, link } = await household();
     const muse = await connect("jeff", "muse");

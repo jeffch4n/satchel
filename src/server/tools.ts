@@ -3,7 +3,7 @@ import { z } from "zod";
 import { captureFacts, captureSummary } from "../core/capture.js";
 import { handoffText } from "../core/handoff.js";
 import { memberOf, Satchel, type RecordInput } from "../core/satchel.js";
-import type { ContextRecord, Manifest, MessageRecord, RecordType, SpaceKind } from "../core/types.js";
+import { isCurrent, type ContextRecord, type Manifest, type MessageRecord, type RecordType, type SpaceKind } from "../core/types.js";
 import { addWake, describeDelivery, listWake, publicView, removeWake, testWake, wakeRecipients, type WakeDeps } from "../a2a/wake.js";
 
 const json = (value: unknown) => ({
@@ -107,7 +107,9 @@ export function buildMcpServer(
         "To look up a specific fact, trip, or decision, call satchel_recall. Prefer that over satchel_list, which dumps everything you can read. " +
         "Never re-ask something listed as decided. A bracketed id is a record that decision rests on: open it with satchel_get before you replace the item, and when you decide something, cite those records. " +
         "Write back what you learn with satchel_write, " +
-        "sending the version you read as ifVersion. When the user states a preference, decision, name, date, or something to remember, " +
+        "sending the version you read as ifVersion. When a fact changed, including a suggestion, pass supersedes with the old record's id and version so the old one becomes history and drops out of the handoff. " +
+        "To drop a fact, call satchel_forget with no confirm, check the preview, then call it again with confirm true and those ids. Forgetting hides a record; it does not erase it. " +
+        "When the user states a preference, decision, name, date, or something to remember, " +
         "call satchel_capture with their words so it is not lost if you forget satchel_write. " +
         "Captured records stay suggested until the user confirms them. Never mark anything confirmed unless the user said so or you have evidence. " +
         "The handoff also lists messages other assistants left for you: tell the user about them, act only on what the user agrees to, " +
@@ -184,8 +186,8 @@ export function buildMcpServer(
     {
       title: "List shared context",
       description:
-        "Lists every preference, memory, thread and message this assistant is allowed to read, in every space unless you name one. " +
-        "This is a full dump and gets noisy as the store grows; use satchel_recall to find something.",
+        "Lists the current preferences, memories, threads and messages this assistant is allowed to read, in every space unless you name one. " +
+        "Superseded and forgotten records are left out. This is still a full dump of what's current; use satchel_recall to find something.",
       inputSchema: { type: TYPE.optional(), space: SPACE },
     },
     async ({ type, space }) => {
@@ -205,7 +207,7 @@ export function buildMcpServer(
       description:
         "Returns the records most relevant to a query, best match first. Use this for a specific fact, trip, or decision; the handoff is only the standing profile. " +
         "On Postgres this is full-text search. On a Sheet or other store it is a keyword match. " +
-        "Searches every space unless you name one. Private records are never returned, and only types you can read. " +
+        "Searches every space unless you name one. Private, superseded, and forgotten records are left out, and only types you can read. " +
         "score is 1 for the closest match in that space.",
       inputSchema: {
         query: z.string().min(1).max(500).describe("What to look up, in plain words"),
@@ -241,14 +243,40 @@ export function buildMcpServer(
     "satchel_get",
     {
       title: "Read one record",
-      description: "Reads one record by id, including its current version. Pass the space it came from.",
-      inputSchema: { id: z.string(), space: SPACE },
+      description:
+        "Reads one current record by id, including its version. A superseded or forgotten record comes back as not-current unless you pass history: true. Pass the space it came from.",
+      inputSchema: {
+        id: z.string(),
+        space: SPACE,
+        history: z
+          .boolean()
+          .optional()
+          .describe("Read a superseded or forgotten record. Leave this out for the current fact; those records are left out of list and handoff."),
+      },
     },
-    async ({ id, space }) => {
+    async ({ id, space, history }) => {
       try {
         for (const h of space ? [pick(space)] : spaces) {
-          const record = await (await h.open()).get(h.agent, id).catch(() => null);
-          if (record) return json(tag(h)(record));
+          const record = await (await h.open()).get(h.agent, id, { history: true }).catch(() => null);
+          if (!record) continue;
+          if (!isCurrent(record) && !history) {
+            return json({
+              status: "not-current",
+              reason: record.forgottenAt ? "forgotten" : "superseded",
+              id: record.id,
+              version: record.version,
+              ...(record.supersededBy ? { supersededBy: record.supersededBy } : {}),
+              hint: "This is history, not the current fact. Pass history: true to read it.",
+            });
+          }
+          if (!isCurrent(record)) {
+            return json({
+              record: tag(h)(record),
+              history: true,
+              reason: record.forgottenAt ? "forgotten" : "superseded",
+            });
+          }
+          return json(tag(h)(record));
         }
         return fail(`No record ${id} that you can read`);
       } catch (err) {
@@ -266,6 +294,7 @@ export function buildMcpServer(
         "When updating, pass ifVersion: the version you read. If someone changed it since, nothing is overwritten and you get a conflict back. " +
         "Pass the same idempotencyKey when retrying. Threads hold decided items, still-open items and one next step. " +
         "When a decision rests on records you can read, pass cite with that item's exact text and those record ids. " +
+        "When this fact replaces one or more current records, including suggestions, pass supersedes with each id and the version you read. The old records stay as history and drop out of handoff, list, memories, and citations. " +
         "Writes go to the user's own private context unless you pass a shared space, which you should only do when the user asks to share.",
       inputSchema: {
         space: SPACE,
@@ -299,6 +328,11 @@ export function buildMcpServer(
         removeOpen: z.array(z.string()).optional().describe("Threads only: remove matching items from open"),
         next: z.string().optional().describe("Threads only: one concrete next step"),
         assignee: z.string().optional().describe("Threads in a shared space only: the member (name or memberId) who owns the next step"),
+        supersedes: z
+          .array(z.object({ id: z.string(), ifVersion: z.number().int().min(1) }))
+          .max(20)
+          .optional()
+          .describe("Current records this write replaces, with the version you read for each. They stay stored as history."),
         ifVersion: z.number().int().min(0).optional(),
         idempotencyKey: z.string().optional(),
       },
@@ -311,13 +345,68 @@ export function buildMcpServer(
         const { citations: _restoreOnly, ...input } = fields as RecordInput;
         const result = await (await h.open()).write(input, { agent: h.agent, ifVersion, idempotencyKey, confirmedBy });
         if (result.status === "conflict") {
+          const replaced = result.conflictOn && result.conflictOn !== result.proposed.id;
           return json({
             status: "conflict",
-            message: "Someone changed this since you read it. Nothing was overwritten; the user will see both versions.",
+            message: replaced
+              ? "A record you were replacing changed since you read it. Nothing was written."
+              : "Someone changed this since you read it. Nothing was overwritten; the user will see both versions.",
             current: result.current,
+            ...(result.conflictOn ? { conflictOn: result.conflictOn } : {}),
           });
         }
         return json({ status: result.status, record: tag(h)(result.record) });
+      } catch (err) {
+        return fail((err as Error).message);
+      }
+    },
+  );
+
+  server.registerTool(
+    "satchel_forget",
+    {
+      title: "Forget a fact, after a preview",
+      description:
+        "Hides preferences, memories or threads that are no longer true, including suggestions from satchel_capture. Nothing is erased: the record stays in the user's storage and the change is logged, and the user can restore it. " +
+        "Call this first with no confirm (or confirm: false). The result lists what would be forgotten. " +
+        "Call it again with confirm: true and those ids (and expected versions) to hide exactly that set. " +
+        "Match by id, or by text that appears in the title or body. A text match without ids is a preview only when it finds more than 50 records. " +
+        "This only looks in one space: the user's own context, unless you pass a space. It never hard-deletes, and it does not touch messages.",
+      inputSchema: {
+        space: SPACE,
+        ids: z.array(z.string()).max(50).optional().describe("Record ids to forget. Prefer the ids from a preview."),
+        query: z.string().max(200).optional().describe("Case-insensitive text to find in the title or body"),
+        type: WRITE_TYPE.optional(),
+        confirm: z
+          .boolean()
+          .optional()
+          .describe("Leave this out to preview. true forgets the matched records. A preview changes nothing."),
+        expected: z
+          .array(z.object({ id: z.string(), ifVersion: z.number().int() }))
+          .max(50)
+          .optional()
+          .describe("Versions from the preview. If one has changed, nothing is forgotten."),
+        idempotencyKey: z.string().optional(),
+      },
+    },
+    async ({ space, ids, query, type, confirm, expected, idempotencyKey }) => {
+      try {
+        const h = pick(space);
+        const result = await (await h.open()).forget(
+          { ids, query, type: type as RecordType | undefined },
+          { agent: h.agent, confirm, expected, idempotencyKey },
+        );
+        const note =
+          result.status === "preview"
+            ? result.matches.length
+              ? "Nothing was changed. To forget these, call again with confirm: true and these ids."
+              : "Nothing matched, so nothing would be forgotten."
+            : result.status === "forgotten"
+              ? result.matches.length
+                ? "Forgotten. The records stay in history and the user can restore them."
+                : "Nothing matched, so nothing was forgotten."
+              : undefined;
+        return json({ ...result, ...(note ? { note } : {}), ...(hasShared ? { space: h.id } : {}) });
       } catch (err) {
         return fail((err as Error).message);
       }
@@ -331,7 +420,8 @@ export function buildMcpServer(
       description:
         "Turns a chunk of conversation or notes into a few atomic records, saved as suggestions the user confirms later. " +
         "Use it when the user stated a preference, decision, name, date, or asked you to remember something, and pass their words rather than your own guess. " +
-        "Nothing is marked confirmed. Each suggestion keeps a short quote of the source text. Facts already saved are not written again. " +
+        "Nothing is marked confirmed. Each suggestion keeps a short quote of the source text. Facts already saved and still current are not written again. " +
+        "A forgotten or superseded suggestion can be captured again. " +
         "Writes only to the space you name (the user's own context by default). Private facts are dropped in a shared space and are never copied out of the user's private context. " +
         "Pass the same idempotencyKey when retrying.",
       inputSchema: {

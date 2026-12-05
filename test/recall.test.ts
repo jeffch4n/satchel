@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import pg from "pg";
 import {
   handoffText,
+  isCurrent,
   keywordSearch,
   MemoryAdapter,
   PostgresAdapter,
@@ -197,6 +198,29 @@ describe("keyword recall", () => {
     expect((await s.recall(USER, "window")).map((hit) => hit.record.title)).toEqual(["Window seat"]);
   });
 
+  it("skips superseded and forgotten records in recall and in the profile", async () => {
+    const s = new Satchel(new MemoryAdapter());
+    await s.init();
+    const old = await s.write({ type: "preference", title: "Window seat" }, { agent: USER });
+    const note = await s.write({ type: "memory", title: "Old hotel note", body: "The window seat hotel" }, { agent: USER });
+    if (old.status !== "written" || note.status !== "written") throw new Error("not written");
+    const next = await s.write(
+      { type: "preference", title: "Aisle seat", supersedes: [{ id: old.record.id, ifVersion: old.record.version }] },
+      { agent: USER },
+    );
+    if (next.status !== "written") throw new Error("not written");
+    await s.forget({ ids: [note.record.id] }, { agent: USER, confirm: true });
+
+    expect(isCurrent((await s.storage.get(old.record.id))!)).toBe(false);
+    expect(isCurrent((await s.storage.get(note.record.id))!)).toBe(false);
+    expect((await s.recall(USER, "window")).map((hit) => hit.record.title)).toEqual([]);
+    expect((await s.recall(USER, "seat")).map((hit) => hit.record.title)).toEqual(["Aisle seat"]);
+    const text = handoffText(await s.storage.list());
+    expect(text).toContain("Aisle seat");
+    expect(text).not.toContain("Window seat");
+    expect(text).not.toContain("Old hotel note");
+  });
+
   it("rejects an empty lookup", async () => {
     const s = await store();
     await expect(s.recall(USER, "   ")).rejects.toThrow(/look up/);
@@ -250,6 +274,15 @@ if (url) {
       // grok can't read memories, and never sees a private preference.
       expect(await s.recall("grok", "connecting")).toEqual([]);
       expect(await s.recall("grok", "passport")).toEqual([]);
+
+      const seat = await s.write({ type: "preference", title: "Window seat" }, { agent: USER });
+      if (seat.status !== "written") throw new Error("not written");
+      await s.write(
+        { type: "preference", title: "Aisle seat", supersedes: [{ id: seat.record.id, ifVersion: seat.record.version }] },
+        { agent: USER },
+      );
+      expect((await s.recall(USER, "window")).map((hit) => hit.record.title)).toEqual([]);
+      expect((await s.recall(USER, "aisle")).map((hit) => hit.record.title)).toEqual(["Aisle seat"]);
       expect((await s.recall(USER, "passport")).map((hit) => hit.record.title)).toContain("Passport number");
 
       const index = await pool.query(`SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = 'records_search_idx'`, [

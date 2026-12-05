@@ -186,10 +186,11 @@ All existing tools gain an optional `space` argument (id or name). Without it, r
 | Tool | Change |
 | --- | --- |
 | `satchel_spaces` | New. Lists the spaces this agent can use, with their names, kinds and the agent's permissions in each. |
-| `satchel_handoff` | Returns one section per space: "Your context", then "Home (shared with Alex)". Unread messages come first, then a short standing profile (identity, timezone, tone, a few preferences, recent items) and the active thread. It is not the whole space. |
-| `satchel_recall` | The records in the named spaces most relevant to a query, best match first, with `space` on each. Private records never cross a space boundary. |
-| `satchel_list`, `satchel_get` | Results carry `space`. Record ids are unique per space, so `get` takes the space too. `list` is the full dump; recall is the lookup. |
-| `satchel_write` | `space` required for shared spaces. Rejects `sensitivity: "private"` there. New field `assignee` (threads). |
+| `satchel_handoff` | Returns one section per space: "Your context", then "Home (shared with Alex)". Unread messages come first, then a short standing profile (identity, timezone, tone, a few preferences) and the active thread, with the record ids behind decided items. It is not the whole space. Superseded and forgotten records are left out. |
+| `satchel_recall` | The current records in the named spaces most relevant to a query, best match first, with `space` on each. Private, superseded, and forgotten records are left out, and nothing crosses from another person's private Satchel. |
+| `satchel_list`, `satchel_get` | Results carry `space`. Record ids are unique per space, so `get` takes the space too. `list` is the current dump; recall is the lookup. |
+| `satchel_write` | `space` required for shared spaces. Rejects `sensitivity: "private"` there. New field `assignee` (threads). `supersedes` replaces current records in that same space only, including suggestions. |
+| `satchel_forget` | Previews, then soft-deletes, in one space (private unless `space` is set). A reader can't forget. Suggestions can be forgotten. |
 | `satchel_capture` | Optional `space`. Suggestions are written only in that space. Private-looking facts are dropped in a shared space, never copied from the private Satchel. |
 | `satchel_send_message` | Already built. Gains `space`; `to` may name a member or `all` there. |
 | `satchel_inbox`, `satchel_mark_read` | Already built. Gain `space`; without it, the inbox covers every space. |

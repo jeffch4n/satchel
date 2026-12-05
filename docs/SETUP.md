@@ -14,7 +14,7 @@ Satchel is a stateless MCP + A2A bridge. Your context lives in **your own storag
 ### Shared spaces
 - Open `/api/connect/space` (or click **Create a shared space** from `/api/connect/manage`) to create a separate store for home, a trip, or a project.
 - Choose **Editor** or **Reader** permissions for invited people, and send them the generated join link.
-- Manage spaces, remove members (with optional Google Drive unsharing), resolve conflicts inline, or undo recent writes right from `/api/connect/manage`.
+- Manage spaces, remove members (with optional Google Drive unsharing), resolve conflicts inline, undo recent writes, or restore a superseded or forgotten record right from `/api/connect/manage`.
 
 ---
 

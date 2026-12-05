@@ -1,4 +1,4 @@
-import type { ContextRecord } from "./types.js";
+import { isCurrent, type ContextRecord } from "./types.js";
 
 /**
  * How much of the store the handoff may carry. The handoff is the standing
@@ -66,7 +66,7 @@ export function buildProfile(records: ContextRecord[], opts: { excludeIds?: stri
   const recentPool: ContextRecord[] = [];
 
   for (const record of records) {
-    if (record.sensitivity === "private" || record.type === "message" || exclude.has(record.id)) continue;
+    if (record.sensitivity === "private" || record.type === "message" || !isCurrent(record) || exclude.has(record.id)) continue;
     const slot = profileSlot(record);
     if (slot === "identity") identity.push(record);
     else if (slot === "timezone") timezone.push(record);
