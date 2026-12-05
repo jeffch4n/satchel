@@ -59,23 +59,23 @@
     <h2 id="quick-start">Quick start</h2>
     <p>You need a Google account and at least one assistant. It takes about two minutes.</p>
     <ol>
-      <li><strong>Sign in.</strong> Open <a href="/api/connect?agents=muse,dots"><code>/api/connect?agents=muse,dots</code></a> and sign in with Google. The <code>agents</code> list names the assistants you want to connect; change it to suit you, for example <code>?agents=muse</code>.</li>
+      <li><strong>Pick your assistants.</strong> Open <a href="/api/connect"><code>/api/connect</code></a>, tick the assistants you use (Muse and Dots are ticked for you), and choose <strong>Continue with Google</strong>. While the app is in testing, Google warns that it hasn't verified Satchel: choose <strong>Advanced</strong>, then <strong>Go to Satchel</strong>.</li>
       <li><strong>Find your sheet.</strong> Satchel creates a spreadsheet called <em>Satchel</em> in your Drive, with a tab for each kind of record and a starter thread. Signing in again reuses the same sheet.</li>
-      <li><strong>Copy each connector.</strong> The page shows, for each assistant, a <strong>Server URL</strong>, a <strong>Bearer token</strong>, and a <strong>URL only</strong> line for apps without a token field.</li>
+      <li><strong>Follow the steps for each assistant.</strong> You land on <strong>Your Satchel</strong>, which has step-by-step setup for each assistant with copy buttons: the <strong>Server URL</strong>, its <strong>secret key</strong> (what an assistant may call an API key, access token or bearer token), and a URL with the key built in for apps without a key field.</li>
       <li><strong>Add Satchel to each assistant</strong> as described below for <a href="#muse">Muse</a> and <a href="#dots">Dots</a>.</li>
       <li><strong>Try it.</strong> Tell Muse: <em>"Save to Satchel that I'm vegetarian and planning a Japan trip in April, max $250 a night for hotels."</em> Then ask Dots: <em>"What do you know about my Japan trip?"</em> Open your sheet to see the new rows, each tagged with the assistant that wrote it.</li>
     </ol>
     <div class="callout warn">
-      <p><strong>Treat each token like a password.</strong> The connect page shows them once. Anyone with a token can act as that assistant on your Satchel. If one leaks, remove Satchel's access in your <a href="https://myaccount.google.com/connections">Google account settings</a>, which stops every token at once, then sign in again for fresh ones.</p>
+      <p><strong>Treat each token like a password.</strong> Anyone with a key can act as that assistant on your Satchel. You can view a key again on <a href="/api/connect/manage">Your Satchel</a> any time. If one leaks, choose <strong>Replace key</strong> on that assistant: the old key stops working at once. <strong>Disconnect</strong> removes an assistant entirely. To stop every key at once, remove Satchel in your <a href="https://myaccount.google.com/connections">Google account settings</a>.</p>
     </div>
     <p>While the Google app is in testing, Google ends the sign-in after 7 days. If an assistant starts getting errors, sign in again and paste the new token.</p>
 
     <h2 id="muse">Connect Muse</h2>
-    <p>Muse supports remote MCP servers. Add Satchel as a remote MCP server using Muse's add-server command, and give it:</p>
+    <p>Muse supports remote MCP servers. Add Satchel as a remote MCP server using Muse's add-server command, and give it the values below. When Muse asks for an <strong>API key</strong>, paste the secret key.</p>
     <table>
       <tr><th>Field</th><th>Value</th></tr>
       <tr><td>Server URL</td><td><code>https://satchel-orcin.vercel.app/api/mcp</code></td></tr>
-      <tr><td>Auth header</td><td><code>Authorization: Bearer sat1_…</code> (Muse's token from the connect page)</td></tr>
+      <tr><td>Auth header</td><td><code>Authorization: Bearer sat1_…</code> (Muse's secret key from Your Satchel)</td></tr>
     </table>
     <p>If Muse only accepts a single URL, use the <strong>URL only</strong> line instead; it carries the token at the end of the URL.</p>
     <p>Then tell Muse: <em>"Check Satchel at the start of each task."</em> Satchel's server already tells connected agents to call <code>satchel_handoff</code> first, but a reminder helps.</p>
@@ -84,14 +84,14 @@
     <p><strong>If Dots lets you add a custom MCP server or connector</strong>, add it exactly like Muse, with Dots's own token, so each assistant is credited for what it writes.</p>
     <p><strong>If it doesn't</strong>, use the copy-paste handoff. It gives Dots the same picture, one paste at a time:</p>
     <ol>
-      <li>Ask an assistant that is connected (for example Muse): <em>"Give me a Satchel handoff I can paste into Dots."</em> It calls <code>satchel_handoff</code> and returns a short text: unread messages, what's decided, what's still open, the next step, and your preferences.</li>
+      <li>On <a href="/api/connect/manage">Your Satchel</a>, open Dots and copy the <strong>Handoff for Dots</strong>. It's a short text: unread messages, what's decided, what's still open, the next step, and your preferences. (Or ask a connected assistant like Muse for <em>"a Satchel handoff I can paste into Dots"</em>.)</li>
       <li>Paste that text into Dots and carry on.</li>
-      <li>When Dots learns something worth keeping, tell Muse and it writes it back to Satchel.</li>
+      <li>At the end, ask Dots for a short "Satchel note", and paste it into the box under Dots on Your Satchel. It's saved as a memory from Dots, so your other assistants see it.</li>
     </ol>
     <p>The handoff never includes records you marked private.</p>
 
     <h3 id="other-agents">Other agents</h3>
-    <p>Any assistant that supports remote MCP over HTTP can connect the same way: Server URL plus Bearer token, or the URL-only form. Add it to the <code>agents</code> list when you sign in, for example <code>/api/connect?agents=muse,dots,claude</code>. Names are lowercase letters, digits and dashes, up to 10 per sign-in. Each agent gets its own token and its own grant, so you can see who wrote what and limit what each one reads.</p>
+    <p>Any assistant that supports remote MCP over HTTP can connect the same way: Server URL plus Bearer token, or the URL-only form. Add it under <strong>Add an assistant</strong> on <a href="/api/connect/manage">Your Satchel</a>, either from the list (Claude and ChatGPT have their own steps) or by typing its name. Each agent gets its own token and its own grant, so you can see who wrote what and limit what each one reads.</p>
     <p>Agents that speak A2A instead of MCP can use the <a href="#a2a">A2A endpoint</a> with the same token.</p>
 
     <h3 id="tools">What agents can do</h3>
@@ -200,7 +200,8 @@ SATCHEL_SECRET=… npx tsx scripts/mint.ts dots postgres "postgres://user:pass@h
     <h2 id="endpoints">Endpoints</h2>
     <table>
       <tr><th>Path</th><th>What</th></tr>
-      <tr><td><code>/api/connect</code></td><td>Sign in and get connectors. <code>?agents=muse,dots</code> picks the agents.</td></tr>
+      <tr><td><code>/api/connect</code></td><td>Pick assistants and sign in. <code>?agents=muse,dots</code> skips the picker.</td></tr>
+      <tr><td><code>/api/connect/manage</code></td><td>Your Satchel: setup steps, view or replace keys, disconnect or add assistants. Signs you out after an hour.</td></tr>
       <tr><td><code>/api/connect/space</code></td><td>Create a shared space and invite people.</td></tr>
       <tr><td><code>/api/connect/join?space=…</code></td><td>Join a space you were invited to.</td></tr>
       <tr><td><code>/api/mcp</code></td><td>MCP endpoint (Streamable HTTP). Bearer token, or <code>/api/mcp/sat1_…</code>.</td></tr>
@@ -210,7 +211,7 @@ SATCHEL_SECRET=… npx tsx scripts/mint.ts dots postgres "postgres://user:pass@h
 
     <h2 id="troubleshooting">Troubleshooting</h2>
     <ul>
-      <li><strong>An assistant suddenly gets auth errors.</strong> The Google sign-in probably expired (every 7 days while the app is in testing). Sign in again at <a href="/api/connect?agents=muse,dots"><code>/api/connect</code></a> and paste the new token.</li>
+      <li><strong>An assistant suddenly gets auth errors.</strong> The Google sign-in probably expired (every 7 days while the app is in testing). Sign in again at <a href="/api/connect/manage"><code>/api/connect/manage</code></a> and paste that assistant's key again. If the error says the key was replaced or the assistant was disconnected, copy the current key from the same page.</li>
       <li><strong>"Google returned no refresh token."</strong> Remove Satchel's access in your <a href="https://myaccount.google.com/connections">Google account</a>, then sign in again.</li>
       <li><strong>An assistant doesn't see a shared space.</strong> It was connected before shared spaces existed. Sign in again and paste its new token.</li>
       <li><strong>Google says the app isn't verified.</strong> While Satchel is in testing, only approved test users can sign in. Ask to be added.</li>
