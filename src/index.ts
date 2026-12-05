@@ -13,6 +13,15 @@ export { buildMcpServer } from "./server/tools.js";
 export { MemoryAdapter } from "./adapters/memory.js";
 export { PostgresAdapter, type PostgresOptions } from "./adapters/postgres.js";
 export {
+  GitHubAdapter,
+  GitHubFetchClient,
+  FakeGitHubClient,
+  GitHubConflictError,
+  type GitHubClient,
+  type GitHubClientOptions,
+  type GitHubFile,
+} from "./adapters/github.js";
+export {
   SheetsAdapter,
   GoogleSheetsClient,
   FakeSheetsClient,

@@ -15,6 +15,7 @@ import {
   type SpaceLink,
   type Source,
   type Status,
+  type ThreadRecord,
 } from "./types.js";
 
 /** Ids sort in creation order, even for records made in the same millisecond. */
@@ -260,6 +261,21 @@ export class Satchel {
       return { status: replayed ? "replayed" : "written", record };
     } catch (err) {
       if (!(err instanceof VersionConflictError)) throw err;
+      // 3-way CRDT-lite auto-merge for collaborative threads: if both sides
+      // touched disjoint fields or appended distinct list items, merge cleanly.
+      if (ifVersion > 0 && proposed.type === "thread" && err.current?.type === "thread") {
+        const merged = await this.tryMergeThread(ifVersion, err.current, proposed, opts.agent);
+        if (merged) {
+          try {
+            const mergeEvent: LogEvent = { ...event, version: merged.version, record: merged };
+            const { record, replayed } = await this.storage.put(merged, err.current.version, mergeEvent);
+            return { status: replayed ? "replayed" : "written", record };
+          } catch (retryErr) {
+            if (!(retryErr instanceof VersionConflictError)) throw retryErr;
+            // Fell into another concurrent race; fall through to standard conflict logging.
+          }
+        }
+      }
       // Keep both versions: the stored one stays, the proposal goes to the log.
       await this.storage.appendLog({
         ...event,
@@ -629,7 +645,7 @@ export class Satchel {
   async conflicts(): Promise<
     { current: ContextRecord | null; proposed: ContextRecord; at: string; agent: string }[]
   > {
-    const log = await this.storage.readLog();
+    const log = await this.storage.readLog({ action: "conflict" });
     const open = [];
     for (const e of log) {
       if (e.action !== "conflict" || !e.record) continue;
@@ -643,7 +659,89 @@ export class Satchel {
 
   /** Every version a record has had, oldest first, for review or undo. */
   async history(id: string): Promise<LogEvent[]> {
-    return (await this.storage.readLog()).filter((e) => e.recordId === id);
+    return this.storage.readLog({ recordId: id });
+  }
+
+  /**
+   * Search readable records by keyword/relevance. Uses native backend search
+   * (e.g. Postgres tsvector GIN) when available, otherwise BM25-weighted token scoring.
+   */
+  async search(
+    agent: string,
+    query: string,
+    opts: { type?: RecordType; limit?: number } = {},
+  ): Promise<ContextRecord[]> {
+    const q = query.trim();
+    if (!q) return [];
+    const limit = Math.min(Math.max(opts.limit ?? 10, 1), 50);
+    const grant = agent === USER ? undefined : await this.grantFor(agent);
+    if (agent !== USER && !grant) return [];
+    if (opts.type && grant && !grant.read.includes(opts.type)) return [];
+
+    if (this.storage.search) {
+      const hits = await this.storage.search(q, { type: opts.type, limit: limit * 2 });
+      return hits
+        .filter((r) => agent === USER || (r.sensitivity !== "private" && grant!.read.includes(r.type)))
+        .slice(0, limit);
+    }
+
+    const candidates = await this.list(agent, opts.type);
+    const terms = tokenize(q);
+    if (!terms.length) return [];
+    const qLower = q.toLowerCase();
+    const nowMs = Date.parse(this.clock());
+    const scored: { record: ContextRecord; score: number }[] = [];
+    for (const r of candidates) {
+      const s = scoreRecord(r, terms, qLower, nowMs);
+      if (s > 0) scored.push({ record: r, score: s });
+    }
+    scored.sort((a, b) => b.score - a.score || b.record.updatedAt.localeCompare(a.record.updatedAt));
+    return scored.slice(0, limit).map((x) => x.record);
+  }
+
+  /** Attempt a clean 3-way merge of a thread conflict against its base version in the log. */
+  private async tryMergeThread(
+    baseVersion: number,
+    current: ThreadRecord,
+    proposed: ThreadRecord,
+    agent: string,
+  ): Promise<ThreadRecord | null> {
+    const hist = await this.history(proposed.id);
+    const baseEvent = hist.find((e) => (e.action === "create" || e.action === "update") && e.version === baseVersion && e.record?.type === "thread");
+    const base = baseEvent?.record?.type === "thread" ? baseEvent.record : undefined;
+    if (!base) return null;
+
+    const pickScalar = <T>(b: T, c: T, p: T): { ok: true; value: T } | { ok: false } => {
+      if (p === b) return { ok: true, value: c };
+      if (c === b) return { ok: true, value: p };
+      if (c === p) return { ok: true, value: c };
+      return { ok: false };
+    };
+
+    const title = pickScalar(base.title, current.title, proposed.title);
+    const body = pickScalar(base.body, current.body, proposed.body);
+    const next = pickScalar(base.next, current.next, proposed.next);
+    const status = pickScalar(base.status, current.status, proposed.status);
+    const sensitivity = pickScalar(base.sensitivity, current.sensitivity, proposed.sensitivity);
+    const assignee = pickScalar(base.assignee, current.assignee, proposed.assignee);
+    if (!title.ok || !body.ok || !next.ok || !status.ok || !sensitivity.ok || !assignee.ok) return null;
+
+    const merged: ThreadRecord = {
+      ...current,
+      title: title.value,
+      body: body.value,
+      next: next.value,
+      status: status.value,
+      sensitivity: sensitivity.value,
+      decided: mergeStringSet(base.decided, current.decided, proposed.decided),
+      open: mergeStringSet(base.open, current.open, proposed.open),
+      version: current.version + 1,
+      source: { agent },
+      updatedAt: this.clock(),
+    };
+    if (assignee.value) merged.assignee = assignee.value;
+    else delete merged.assignee;
+    return merged;
   }
 
   private merge(existing: ContextRecord | null, input: RecordInput, agent: string): ContextRecord {
@@ -742,6 +840,42 @@ export class Satchel {
     if (!manifest) throw new ValidationError("Call init() first");
     return manifest;
   }
+}
+
+const tokenize = (text: string): string[] =>
+  [...new Set(text.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 2))];
+
+function scoreRecord(r: ContextRecord, terms: string[], qLower: string, nowMs: number): number {
+  const title = r.title.toLowerCase();
+  const body = r.body.toLowerCase();
+  const extra =
+    r.type === "thread"
+      ? `${r.decided.join(" ")} ${r.open.join(" ")} ${r.next}`.toLowerCase()
+      : "";
+  let score = 0;
+  for (const t of terms) {
+    if (title.includes(t)) score += 3;
+    if (extra.includes(t)) score += 2;
+    if (body.includes(t)) score += 1;
+  }
+  if (score === 0) return 0;
+  if (title.includes(qLower) || body.includes(qLower)) score += 2;
+  if (r.status === "confirmed") score += 0.35;
+  const ageDays = Math.max(0, (nowMs - Date.parse(r.updatedAt)) / 86_400_000);
+  score += 0.5 / (1 + ageDays / 30);
+  return score;
+}
+
+/** Commutative 3-way set merge: preserves additions & removals from both sides relative to base. */
+function mergeStringSet(base: string[], current: string[], proposed: string[]): string[] {
+  const baseSet = new Set(base);
+  const propSet = new Set(proposed);
+  const removedByProp = new Set(base.filter((x) => !propSet.has(x)));
+  const out = current.filter((x) => !removedByProp.has(x));
+  for (const item of proposed) {
+    if (!baseSet.has(item) && !out.includes(item)) out.push(item);
+  }
+  return out;
 }
 
 /** Whether a message is for this agent: by name, by its member, or to everyone. */

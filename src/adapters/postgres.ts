@@ -2,7 +2,9 @@ import pg from "pg";
 import {
   StoreNotEmptyError,
   VersionConflictError,
+  type LogFilter,
   type PutResult,
+  type SearchOptions,
   type StorageAdapter,
 } from "../core/adapter.js";
 import type { ContextRecord, LogEvent, Manifest, RecordType } from "../core/types.js";
@@ -61,7 +63,14 @@ export class PostgresAdapter implements StorageAdapter {
         updated_at timestamptz NOT NULL,
         data jsonb NOT NULL
       );
+      ALTER TABLE ${this.s}.records
+        ADD COLUMN IF NOT EXISTS search_tsv tsvector GENERATED ALWAYS AS (
+          setweight(to_tsvector('english', coalesce(data->>'title', '')), 'A') ||
+          setweight(to_tsvector('english', coalesce(data->>'next', '') || ' ' || coalesce(data->>'decided', '') || ' ' || coalesce(data->>'open', '')), 'B') ||
+          setweight(to_tsvector('english', coalesce(data->>'body', '')), 'C')
+        ) STORED;
       CREATE INDEX IF NOT EXISTS records_type_idx ON ${this.s}.records (type);
+      CREATE INDEX IF NOT EXISTS records_fts_idx ON ${this.s}.records USING GIN (search_tsv);
       CREATE INDEX IF NOT EXISTS records_message_to_idx ON ${this.s}.records ((data->>'to'))
         WHERE type = 'message';
       CREATE TABLE IF NOT EXISTS ${this.s}.log (
@@ -73,6 +82,7 @@ export class PostgresAdapter implements StorageAdapter {
         event jsonb NOT NULL
       );
       CREATE INDEX IF NOT EXISTS log_record_idx ON ${this.s}.log (record_id);
+      CREATE INDEX IF NOT EXISTS log_action_idx ON ${this.s}.log (action);
     `);
   }
 
@@ -161,8 +171,54 @@ export class PostgresAdapter implements StorageAdapter {
     );
   }
 
-  async readLog(): Promise<LogEvent[]> {
-    const { rows } = await this.pool.query(`SELECT event FROM ${this.s}.log ORDER BY seq`);
+  async search(query: string, opts: SearchOptions = {}): Promise<ContextRecord[]> {
+    const q = query.trim();
+    if (!q) return [];
+    const limit = Math.min(Math.max(opts.limit ?? 10, 1), 50);
+    const params: unknown[] = [q];
+    let where = `search_tsv @@ websearch_to_tsquery('english', $1)`;
+    if (opts.type) {
+      params.push(opts.type);
+      where += ` AND type = $${params.length}`;
+    }
+    params.push(limit);
+    const { rows } = await this.pool.query(
+      `SELECT data FROM ${this.s}.records
+       WHERE ${where}
+       ORDER BY ts_rank(search_tsv, websearch_to_tsquery('english', $1)) DESC, updated_at DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+    return rows.map((r) => r.data);
+  }
+
+  async readLog(filter?: LogFilter): Promise<LogEvent[]> {
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.recordId) {
+      params.push(filter.recordId);
+      conds.push(`record_id = $${params.length}`);
+    }
+    if (filter?.action) {
+      params.push(filter.action);
+      conds.push(`action = $${params.length}`);
+    }
+    if (filter?.since) {
+      params.push(filter.since);
+      conds.push(`at >= $${params.length}`);
+    }
+    const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+    if (filter?.limit) {
+      params.push(filter.limit);
+      const { rows } = await this.pool.query(
+        `SELECT event FROM (
+           SELECT seq, event FROM ${this.s}.log ${where} ORDER BY seq DESC LIMIT $${params.length}
+         ) sub ORDER BY seq ASC`,
+        params,
+      );
+      return rows.map((r) => r.event);
+    }
+    const { rows } = await this.pool.query(`SELECT event FROM ${this.s}.log ${where} ORDER BY seq`, params);
     return rows.map((r) => r.event);
   }
 

@@ -8,7 +8,8 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
  */
 export type StorageTarget =
   | { kind: "google-sheets"; spreadsheetId: string; refreshToken: string }
-  | { kind: "postgres"; url: string; schema?: string };
+  | { kind: "postgres"; url: string; schema?: string }
+  | { kind: "github"; owner: string; repo: string; token: string; branch?: string; prefix?: string };
 
 export interface AgentCredential {
   v: 1;

@@ -174,6 +174,33 @@ export function buildMcpServer(
   );
 
   server.registerTool(
+    "satchel_search",
+    {
+      title: "Search shared context",
+      description:
+        "Searches readable preferences, memories, threads and messages by keyword and relevance across your private context and shared spaces. Use this instead of listing everything when looking for a specific topic.",
+      inputSchema: {
+        query: z.string().min(1).describe("Keywords or topic to search for"),
+        type: TYPE.optional(),
+        limit: z.number().int().min(1).max(25).optional().describe("Max results per space (default 10)"),
+        space: SPACE,
+      },
+    },
+    async ({ query, type, limit, space }) => {
+      try {
+        const results = await across(space, async (h, s) =>
+          (await s.search(h.agent, query, { type: type as RecordType | undefined, limit })).map(tag(h)),
+        );
+        const hits = results.flatMap((r) => ("error" in r ? [] : r.value));
+        const errors = results.flatMap((r) => ("error" in r ? [{ space: r.h.id, name: r.h.name, error: r.error }] : []));
+        return json(errors.length ? { results: hits, errors } : hits);
+      } catch (err) {
+        return fail((err as Error).message);
+      }
+    },
+  );
+
+  server.registerTool(
     "satchel_list",
     {
       title: "List shared context",

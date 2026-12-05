@@ -1,4 +1,18 @@
-import type { ContextRecord, LogEvent, Manifest, RecordType } from "./types.js";
+import type { ContextRecord, LogAction, LogEvent, Manifest, RecordType } from "./types.js";
+
+/** Optional filter pushdown for `readLog()`. */
+export interface LogFilter {
+  recordId?: string;
+  action?: LogAction;
+  since?: string;
+  limit?: number;
+}
+
+/** Optional search options for `StorageAdapter.search()`. */
+export interface SearchOptions {
+  type?: RecordType;
+  limit?: number;
+}
 
 /**
  * Raised by `put` / `remove` when `ifVersion` does not match what is stored.
@@ -60,8 +74,11 @@ export interface StorageAdapter {
   /** Append an event that changes no record (e.g. a conflict). */
   appendLog(event: LogEvent): Promise<void>;
 
-  /** All log events, oldest first. */
-  readLog(): Promise<LogEvent[]>;
+  /** Log events, oldest first. Adapters may push filters down to storage. */
+  readLog(filter?: LogFilter): Promise<LogEvent[]>;
+
+  /** Optional native full-text / hybrid search. Falls back to in-memory BM25 in Satchel. */
+  search?(query: string, opts?: SearchOptions): Promise<ContextRecord[]>;
 
   /**
    * Load a full export into an EMPTY store, keeping versions and history

@@ -1,4 +1,4 @@
-import type { ContextRecord, MessageRecord, PreferenceRecord, ThreadRecord } from "./types.js";
+import type { ContextRecord, MemoryRecord, MessageRecord, PreferenceRecord, ThreadRecord } from "./types.js";
 
 const STALE_DAYS = 14;
 
@@ -26,6 +26,10 @@ export function handoffText(
     ? threads.find((t) => t.id === options.threadId)
     : threads.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
   const prefs = visible.filter((r): r is PreferenceRecord => r.type === "preference");
+  const memories = visible
+    .filter((r): r is MemoryRecord => r.type === "memory")
+    .sort((a, b) => rankMemory(b, now) - rankMemory(a, now))
+    .slice(0, 5);
 
   const lines: string[] = [];
   const messages = options.messages ?? [];
@@ -60,8 +64,26 @@ export function handoffText(
       lines.push(line);
     }
   }
+  if (memories.length) {
+    lines.push("", "Recent memories:");
+    for (const m of memories) {
+      let line = `- ${m.title}`;
+      if (m.observedAt) {
+        const days = (now.getTime() - Date.parse(m.observedAt)) / 86_400_000;
+        line += days > STALE_DAYS ? ` (as of ${m.observedAt.slice(0, 10)}, may be stale)` : ` (as of ${m.observedAt.slice(0, 10)})`;
+      }
+      lines.push(line);
+    }
+  }
   if (!lines.length) return "No shared context yet.";
   return lines.join("\n").trim() + "\n";
+}
+
+function rankMemory(m: MemoryRecord, now: Date): number {
+  const ageDays = Math.max(0, (now.getTime() - Date.parse(m.updatedAt)) / 86_400_000);
+  const recency = 1 / (1 + ageDays / 14);
+  const statusBoost = m.status === "confirmed" ? 0.4 : m.status === "preferred" ? 0.2 : 0;
+  return recency + statusBoost;
 }
 
 const bullets = (items: string[], empty: string) =>

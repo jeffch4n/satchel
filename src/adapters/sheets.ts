@@ -3,6 +3,7 @@ import { sheets as googleSheets, type sheets_v4 } from "@googleapis/sheets";
 import {
   StoreNotEmptyError,
   VersionConflictError,
+  type LogFilter,
   type PutResult,
   type StorageAdapter,
 } from "../core/adapter.js";
@@ -278,10 +279,15 @@ export class SheetsAdapter implements StorageAdapter {
     }
   }
 
-  async readLog(): Promise<LogEvent[]> {
+  async readLog(filter?: LogFilter): Promise<LogEvent[]> {
     this.begin();
     await this.load(false, true);
-    return this.log!.filter((r) => r[0]).map(rowToEvent);
+    let events = this.log!.filter((r) => r[0]).map(rowToEvent);
+    if (filter?.recordId) events = events.filter((e) => e.recordId === filter.recordId);
+    if (filter?.action) events = events.filter((e) => e.action === filter.action);
+    if (filter?.since) events = events.filter((e) => e.at >= filter.since!);
+    if (filter?.limit && events.length > filter.limit) events = events.slice(-filter.limit);
+    return events;
   }
 
   async importAll(records: ContextRecord[], log: LogEvent[]): Promise<void> {
