@@ -1,2 +1,2 @@
 // Same endpoint for clients that only take a URL: /api/mcp/sat1_…
-export { GET, POST, DELETE } from "./index.js";
+export { GET, POST, DELETE, OPTIONS } from "./index.js";
