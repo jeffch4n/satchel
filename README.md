@@ -1,6 +1,8 @@
 # Satchel
 
-Satchel keeps one body of context (preferences, memories and active threads) in sync across your always-on agents, such as Grok, Grok Bot, Muse and Dots. The context lives in storage **you** own. Satchel never stores it.
+Satchel keeps one body of context (preferences, memories and active threads) in sync across your always-on agents, such as Muse and Dots. The context lives in storage **you** own. Satchel never stores it.
+
+User docs and sign-in: https://satchel-orcin.vercel.app (docs at `/docs/`, source in `public/`).
 
 ## What's here (step 2: storage)
 
