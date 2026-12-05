@@ -5,6 +5,7 @@ import { Satchel } from "../core/satchel.js";
 import { PostgresAdapter } from "../adapters/postgres.js";
 import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
 import { credentialProblem, InvalidCredentialError, openCredential, openTarget, parseKey, type StorageTarget } from "./credentials.js";
+import { followMove } from "./move.js";
 import { buildMcpServer, type SpaceHandle } from "./tools.js";
 
 export interface OpenedStorage {
@@ -92,16 +93,20 @@ export async function handleMcpRequest(req: Request, deps: HandlerDeps): Promise
     throw err;
   }
 
-  const storage = await deps.openStorage(cred.storage);
+  let storage = await deps.openStorage(cred.storage);
   const opened: OpenedStorage[] = [storage];
   try {
-    const satchel = new Satchel(storage.adapter);
     // Only tool calls touch storage. initialize, tools/list and notifications
     // are answered without reading the user's sheet, which saves quota.
     let shared: SpaceHandle[] = [];
+    let satchel = new Satchel(storage.adapter);
     if (await callsTools(req)) {
+      // If the Satchel moved (say from a Sheet to Postgres), old keys follow it there.
+      const followed = await followMove(storage, { key: deps.key, open: deps.openStorage });
+      if (followed.storage !== storage) opened.push((storage = followed.storage));
+      satchel = new Satchel(storage.adapter);
       // A disconnected agent or a replaced key is refused here, with a reason the agent can pass on.
-      const problem = credentialProblem(cred, await satchel.storage.getManifest());
+      const problem = credentialProblem(cred, followed.manifest);
       if (problem) return unauthorized(problem);
       shared = await sharedSpaces(satchel, cred.agent, deps, opened);
     }
@@ -149,10 +154,13 @@ async function sharedSpaces(
         (opening ??= (async () => {
           const target = openTarget(link.target, deps.key);
           if (!target) throw new Error("This space's access can't be read; join it again");
-          const storage = await deps.openStorage(target);
-          opened.push(storage);
-          const space = await storage.adapter.getManifest();
+          const first = await deps.openStorage(target);
+          opened.push(first);
+          const { storage, manifest: space, movedTarget } = await followMove(first, { key: deps.key, open: deps.openStorage }, memberId);
+          if (storage !== first) opened.push(storage);
           if (space?.space?.id !== link.id) throw new Error("This space was moved or deleted");
+          // The space moved since this member last used it: keep their own link pointing at the new home.
+          if (movedTarget) await priv.linkSpace({ ...link, target: movedTarget }).catch(() => undefined);
           return new Satchel(storage.adapter);
         })()),
     };

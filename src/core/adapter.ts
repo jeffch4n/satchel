@@ -68,6 +68,12 @@ export interface StorageAdapter {
    * exactly. Used to move between backends. Throws if the store has records.
    */
   importAll(records: ContextRecord[], log: LogEvent[]): Promise<void>;
+
+  /**
+   * Optional: remove everything (manifest, records, log). Only used to undo
+   * a move that failed partway, on a store the move found empty.
+   */
+  clear?(): Promise<void>;
 }
 
 export class StoreNotEmptyError extends Error {

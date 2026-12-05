@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   FakeSheetsClient,
+  MemoryAdapter,
   handleConnect,
   openCredential,
   Satchel,
@@ -180,6 +181,47 @@ describe("browser sign-in", () => {
 
     expect((await act(d, session, { action: "disconnect", agent: "dots" }, "https://evil.test")).status).toBe(403);
     expect(await kid("dots")).toBeDefined();
+  });
+
+  it("moves the Satchel to Postgres from the page, and old and new keys both reach it", async () => {
+    const { d, sheet } = deps();
+    const db = new MemoryAdapter();
+    const closed: string[] = [];
+    d.moveSettleMs = 0;
+    d.postgres = (url, schema) => ({ adapter: db, query: async () => undefined, close: async () => void closed.push(schema) });
+    const { session, page } = await connect(d, "?agents=muse,dots");
+    expect(page).toContain("Move to Postgres or Supabase");
+    const [oldKey] = keysIn(page);
+
+    const bad = await act(d, session, { action: "move", url: "mysql://nope" });
+    expect(bad.status).toBe(400);
+    const pw = await act(d, session, { action: "move", url: "postgresql://postgres:[YOUR-PASSWORD]@db.x.supabase.co:5432/postgres" });
+    expect(await pw.text()).toContain("in place of [YOUR-PASSWORD]");
+
+    const dbUrl = "postgresql://postgres:hunter2hunter2@db.abc.supabase.co:5432/postgres";
+    const moved = await act(d, session, { action: "move", url: dbUrl });
+    expect(moved.status).toBe(303);
+    expect(new URL(moved.headers.get("location")!, base).searchParams.get("done")).toContain("Moved 1 record");
+    expect(closed).toContain("satchel");
+
+    const after = await (await handleConnect(new Request(`${base}${moved.headers.get("location")}`, { headers: { cookie: session } }), d)).text();
+    expect(after).toContain("Postgres at db.abc.supabase.co");
+    expect(after).not.toContain("hunter2");
+    expect(after).not.toContain("Move to Postgres or Supabase");
+    // New keys go straight to the database; the old one still points at the sheet, which forwards.
+    const newKey = keysIn(after)[0];
+    expect(openCredential(newKey, key).storage.kind).toBe("postgres");
+    expect(openCredential(oldKey, key).storage.kind).toBe("google-sheets");
+    expect(openCredential(newKey, key).kid).toBe(openCredential(oldKey, key).kid);
+    expect((await new SheetsAdapter(sheet()!).getManifest())!.movedTo).toBeTruthy();
+
+    // Changes on the page now go to the database, not the frozen sheet.
+    await act(d, session, { action: "disconnect", agent: "dots" });
+    expect((await db.getManifest())!.grants.map((g) => g.agent)).toEqual(["muse"]);
+    expect((await new SheetsAdapter(sheet()!).getManifest())!.grants.map((g) => g.agent)).toEqual(["muse", "dots"]);
+    // Signing in again connects new agents in the database too.
+    await connect(d, "?agents=claude");
+    expect((await db.getManifest())!.grants.map((g) => g.agent)).toEqual(["muse", "claude"]);
   });
 
   it("asks a signed-out visitor to sign in, and signs out", async () => {

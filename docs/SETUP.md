@@ -68,4 +68,6 @@ Satchel's A2A Agent Card is at `<SATCHEL_URL>/.well-known/agent-card.json`. An a
 
 ## Moving to Postgres later
 
-`migrate()` copies everything, including versions and history, from the sheet to any Postgres (Supabase and Neon work). Then mint new connectors that point at it with `scripts/mint.ts`.
+On the manage page (`/api/connect/manage`), **Storage → Move to Postgres or Supabase** moves a Satchel in one step: paste a connection URL and it locks the sheet for the copy, copies everything (records, versions, history, grants, messages and read state), replays any write that landed during the copy, and leaves a sealed pointer in the sheet. Existing keys keep working because the server follows that pointer; keys minted after the move go straight to Postgres. Shared spaces move the same way (owner only), and every other member gets their own database login. How it works: `src/server/move.ts`.
+
+From code, `migrate()` still copies one store to another, and `moveStore()` does the whole locked move.

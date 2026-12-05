@@ -8,6 +8,7 @@ export * from "./server/credentials.js";
 export * from "./server/handler.js";
 export * from "./server/connect.js";
 export * from "./server/spaces.js";
+export * from "./server/move.js";
 export { PRIVATE_SPACE, type SpaceHandle } from "./server/tools.js";
 export { buildMcpServer } from "./server/tools.js";
 export { MemoryAdapter } from "./adapters/memory.js";

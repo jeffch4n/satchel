@@ -221,7 +221,7 @@ a{color:inherit}
 .pick:has(input:checked){border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 .pick input{margin-top:4px;accent-color:var(--accent)}.pick small{display:block;color:var(--muted);font-size:13px}
 .label,label[for]{display:block;color:var(--muted);font-size:14px;margin-top:14px}
-input[type=text],input:not([type]),input[type=email],textarea{display:block;width:100%;font:inherit;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:inherit;margin-top:4px}
+input[type=text],input:not([type]),input[type=email],input[type=password],textarea{display:block;width:100%;font:inherit;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:inherit;margin-top:4px}
 textarea{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical}
 button{font:inherit;padding:10px 16px;border-radius:9px;border:1px solid var(--accent);background:var(--accent);color:var(--bg);cursor:pointer;font-weight:550}
 button.secondary,button.copy{background:transparent;color:var(--fg);border-color:var(--line)}

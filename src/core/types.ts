@@ -156,6 +156,27 @@ export interface Member {
   name: string;
   role: MemberRole;
   joinedAt: string;
+  /** Postgres spaces: this member's own database login, so removing them can drop it. Not a secret. */
+  dbRole?: string;
+}
+
+/**
+ * Set on a store whose contents moved to another backend (e.g. a Google
+ * Sheet that moved to Postgres). Old keys still point here, so the server
+ * follows `target` instead of asking every assistant for a new key. Targets
+ * are sealed with the server key: the user's storage never holds a database
+ * password in readable form.
+ */
+export interface MovedTo {
+  /** Backend kind of the new home, e.g. "postgres". */
+  kind: string;
+  at: string;
+  /** Sealed storage access for the new home (the owner's, in a shared space). */
+  target: string;
+  /** Shared spaces: each member's own sealed access, by memberId. */
+  members?: Record<string, string>;
+  /** Where it went, for showing the user; never a password. */
+  label?: string;
 }
 
 /**
@@ -183,4 +204,12 @@ export interface Manifest {
   members?: Member[];
   /** Private space: the shared spaces this user has joined. */
   spaces?: SpaceLink[];
+  /**
+   * While a move to another backend copies this store: writes are refused
+   * until then (ISO 8601), so nothing is lost. Expires on its own if the
+   * move dies.
+   */
+  lockedUntil?: string;
+  /** This store moved; its contents live at the new home. */
+  movedTo?: MovedTo;
 }

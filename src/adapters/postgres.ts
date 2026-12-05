@@ -163,6 +163,15 @@ export class PostgresAdapter implements StorageAdapter {
     });
   }
 
+  async clear(): Promise<void> {
+    await this.pool.query(`TRUNCATE ${this.s}.manifest, ${this.s}.records, ${this.s}.log`);
+  }
+
+  /** The schema this adapter keeps its tables in. */
+  get schema(): string {
+    return this.s.slice(1, -1);
+  }
+
   private async tx<T>(
     fn: (c: pg.PoolClient) => Promise<T>,
     idempotencyKey?: string,
