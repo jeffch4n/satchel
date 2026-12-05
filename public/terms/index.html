@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terms of service · Satchel</title>
+<meta name="description" content="The terms for using the hosted Satchel service.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 7V5.5A2.5 2.5 0 0 1 10.5 3h3A2.5 2.5 0 0 1 16 5.5V7"/><rect x="3" y="7" width="18" height="14" rx="3"/><path d="M3 12h18"/><path d="M12 12v3"/></svg>Satchel</a>
+    <nav>
+      <a href="/docs/">Docs</a>
+      <a class="hide-sm" href="/privacy/">Privacy</a>
+      <a class="hide-sm" href="/terms/" aria-current="page">Terms</a>
+      <a href="https://github.com/jeffch4n/satchel">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap docs legal">
+  <article>
+    <h1>Terms of service</h1>
+    <p class="lede">Effective December 5, 2026</p>
+
+    <p>These terms cover your use of the hosted Satchel service at this website ("Satchel", "we", "us"). By signing in or connecting an assistant, you agree to them. If you don't agree, don't use the service. Our <a href="/privacy/">privacy policy</a> explains how we handle your data.</p>
+
+    <h2 id="service">The service</h2>
+    <p>Satchel lets AI assistants you choose share your preferences, memories, active tasks and messages, which are stored in storage you own, such as a Google Sheet in your Drive or your own Postgres database. The hosted service is currently free and in early testing. Features may change, and we may suspend or end the service at any time. Because your data is in your own storage, it stays with you if we do.</p>
+
+    <h2 id="account">Your storage and keys</h2>
+    <ul>
+      <li>You need a Google account (or your own Postgres database) to use Satchel, and you're responsible for that account and its terms.</li>
+      <li>Each connected assistant gets a Satchel key. Keep keys secret. Anyone with a key can do whatever that assistant is allowed to do. If a key leaks, replace or disconnect it on the <a href="/api/connect/manage">Your Satchel</a> page.</li>
+      <li>You decide which assistants to connect and what each may read and write. Those assistants are run by other companies under their own terms, and we aren't responsible for what they do with the data you let them access.</li>
+    </ul>
+
+    <h2 id="content">Your content</h2>
+    <p>You own what you and your assistants store in Satchel. You give us only the permission needed to run the service: to read, write and transmit your content on your behalf, to the storage and assistants you choose. Content in a shared space is visible to its members and their assistants.</p>
+
+    <h2 id="use">Acceptable use</h2>
+    <p>Don't use Satchel to:</p>
+    <ul>
+      <li>break the law or infringe anyone's rights;</li>
+      <li>access storage, keys or spaces that aren't yours, or invite people to spaces to spam or harass them;</li>
+      <li>disrupt, overload or probe the service for vulnerabilities without permission, or get around its limits;</li>
+      <li>send malware, or abuse the wake-up feature to send requests to systems you don't control.</li>
+    </ul>
+    <p>We may block keys or access that break these terms or put the service or other users at risk.</p>
+
+    <h2 id="disclaimer">No warranty</h2>
+    <p>Satchel is provided "as is" and "as available", without warranties of any kind, express or implied, including merchantability, fitness for a particular purpose and non-infringement. We don't promise the service will be uninterrupted, error-free, or that it won't lose or corrupt data. Keep your own backups; you can export your data at any time.</p>
+
+    <h2 id="liability">Limitation of liability</h2>
+    <p>To the fullest extent the law allows, we are not liable for any indirect, incidental, special, consequential or punitive damages, or for lost data, profits or revenue, arising from your use of Satchel. Our total liability for any claim about the service is limited to the greater of the amount you paid us in the 12 months before the claim, or US$50. Some places don't allow these limits, so they may not all apply to you.</p>
+
+    <h2 id="ending">Ending use</h2>
+    <p>You can stop at any time: disconnect your assistants and remove Satchel from your <a href="https://myaccount.google.com/connections">Google account connections</a>. Your sheet stays yours to keep or delete.</p>
+
+    <h2 id="changes">Changes to these terms</h2>
+    <p>We may update these terms. We'll change the date at the top, and for significant changes we'll give notice on this site. Using Satchel after a change means you accept the new terms.</p>
+
+    <h2 id="law">Governing law</h2>
+    <p>These terms are governed by the laws of <!-- TODO: fill in the governing jurisdiction --><strong>[jurisdiction]</strong>, without regard to its conflict of laws rules.</p>
+
+    <h2 id="contact">Contact</h2>
+    <p>Questions about these terms: <!-- TODO: replace with the real contact address before Google verification --><strong>[contact email]</strong>.</p>
+  </article>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Satchel</span>
+    <a href="/">Home</a>
+    <a href="/docs/">Docs</a>
+    <a href="/privacy/">Privacy</a>
+    <a href="/terms/">Terms</a>
+    <a href="https://github.com/jeffch4n/satchel">GitHub</a>
+  </div>
+</footer>
+</body>
+</html>
