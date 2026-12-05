@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Satchel docs</title>
+<meta name="description" content="How to set up Satchel, connect Muse and Dots, use the agent inbox, shared spaces and A2A, and self-host.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 7V5.5A2.5 2.5 0 0 1 10.5 3h3A2.5 2.5 0 0 1 16 5.5V7"/><rect x="3" y="7" width="18" height="14" rx="3"/><path d="M3 12h18"/><path d="M12 12v3"/></svg>Satchel</a>
+    <nav>
+      <a href="/docs/" aria-current="page">Docs</a>
+      <a class="hide-sm" href="/docs/#privacy">Privacy</a>
+      <a href="https://github.com/jeffch4n/satchel">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap docs">
+  <aside>
+    <p>Start</p>
+    <a href="#what-is-satchel">What is Satchel</a>
+    <a href="#quick-start">Quick start</a>
+    <p>Agents</p>
+    <a href="#muse">Muse</a>
+    <a href="#dots">Dots</a>
+    <a href="#other-agents">Other agents</a>
+    <a href="#tools">What agents can do</a>
+    <p>Features</p>
+    <a href="#messaging">Agent inbox</a>
+    <a href="#shared-spaces">Shared spaces</a>
+    <a href="#a2a">A2A and wake-ups</a>
+    <p>More</p>
+    <a href="#privacy">Privacy: you own your data</a>
+    <a href="#postgres">Moving to Postgres</a>
+    <a href="#self-hosting">Self-hosting</a>
+    <a href="#endpoints">Endpoints</a>
+    <a href="#troubleshooting">Troubleshooting</a>
+  </aside>
+
+  <article>
+    <h1>Satchel docs</h1>
+    <p class="lede">Everything you need to give your assistants one shared memory that you own.</p>
+
+    <h2 id="what-is-satchel">What is Satchel</h2>
+    <p>Satchel keeps one body of context in sync across your always-on assistants, such as Muse and Dots. Tell one assistant something and the others pick it up, without you repeating yourself.</p>
+    <p>That context is three kinds of record:</p>
+    <ul>
+      <li><strong>Preferences:</strong> things that stay true, like "vegetarian" or "aisle seat".</li>
+      <li><strong>Memories:</strong> facts worth keeping, like "Alex's birthday is in June".</li>
+      <li><strong>Threads:</strong> active tasks, each with what's <em>decided</em>, what's <em>still open</em>, and the <em>next step</em>. For example, a Japan trip: decided "Apr 3 to 12, max $250 a night", still open "hotel A or B", next step "compare the two hotels".</li>
+    </ul>
+    <p>All of it lives in storage <strong>you</strong> own: a Google Sheet in your Drive to start, or your own Postgres (Supabase, Neon) if you prefer. Satchel's server is a stateless function. Each request, it opens your storage with the key your assistant carries, answers, and forgets. It never keeps a copy.</p>
+
+    <h2 id="quick-start">Quick start</h2>
+    <p>You need a Google account and at least one assistant. It takes about two minutes.</p>
+    <ol>
+      <li><strong>Sign in.</strong> Open <a href="/api/connect?agents=muse,dots"><code>/api/connect?agents=muse,dots</code></a> and sign in with Google. The <code>agents</code> list names the assistants you want to connect; change it to suit you, for example <code>?agents=muse</code>.</li>
+      <li><strong>Find your sheet.</strong> Satchel creates a spreadsheet called <em>Satchel</em> in your Drive, with a tab for each kind of record and a starter thread. Signing in again reuses the same sheet.</li>
+      <li><strong>Copy each connector.</strong> The page shows, for each assistant, a <strong>Server URL</strong>, a <strong>Bearer token</strong>, and a <strong>URL only</strong> line for apps without a token field.</li>
+      <li><strong>Add Satchel to each assistant</strong> as described below for <a href="#muse">Muse</a> and <a href="#dots">Dots</a>.</li>
+      <li><strong>Try it.</strong> Tell Muse: <em>"Save to Satchel that I'm vegetarian and planning a Japan trip in April, max $250 a night for hotels."</em> Then ask Dots: <em>"What do you know about my Japan trip?"</em> Open your sheet to see the new rows, each tagged with the assistant that wrote it.</li>
+    </ol>
+    <div class="callout warn">
+      <p><strong>Treat each token like a password.</strong> The connect page shows them once. Anyone with a token can act as that assistant on your Satchel. If one leaks, remove Satchel's access in your <a href="https://myaccount.google.com/connections">Google account settings</a>, which stops every token at once, then sign in again for fresh ones.</p>
+    </div>
+    <p>While the Google app is in testing, Google ends the sign-in after 7 days. If an assistant starts getting errors, sign in again and paste the new token.</p>
+
+    <h2 id="muse">Connect Muse</h2>
+    <p>Muse supports remote MCP servers. Add Satchel as a remote MCP server using Muse's add-server command, and give it:</p>
+    <table>
+      <tr><th>Field</th><th>Value</th></tr>
+      <tr><td>Server URL</td><td><code>https://satchel-orcin.vercel.app/api/mcp</code></td></tr>
+      <tr><td>Auth header</td><td><code>Authorization: Bearer sat1_…</code> (Muse's token from the connect page)</td></tr>
+    </table>
+    <p>If Muse only accepts a single URL, use the <strong>URL only</strong> line instead; it carries the token at the end of the URL.</p>
+    <p>Then tell Muse: <em>"Check Satchel at the start of each task."</em> Satchel's server already tells connected agents to call <code>satchel_handoff</code> first, but a reminder helps.</p>
+
+    <h2 id="dots">Connect Dots</h2>
+    <p><strong>If Dots lets you add a custom MCP server or connector</strong>, add it exactly like Muse, with Dots's own token, so each assistant is credited for what it writes.</p>
+    <p><strong>If it doesn't</strong>, use the copy-paste handoff. It gives Dots the same picture, one paste at a time:</p>
+    <ol>
+      <li>Ask an assistant that is connected (for example Muse): <em>"Give me a Satchel handoff I can paste into Dots."</em> It calls <code>satchel_handoff</code> and returns a short text: unread messages, what's decided, what's still open, the next step, and your preferences.</li>
+      <li>Paste that text into Dots and carry on.</li>
+      <li>When Dots learns something worth keeping, tell Muse and it writes it back to Satchel.</li>
+    </ol>
+    <p>The handoff never includes records you marked private.</p>
+
+    <h3 id="other-agents">Other agents</h3>
+    <p>Any assistant that supports remote MCP over HTTP can connect the same way: Server URL plus Bearer token, or the URL-only form. Add it to the <code>agents</code> list when you sign in, for example <code>/api/connect?agents=muse,dots,claude</code>. Names are lowercase letters, digits and dashes, up to 10 per sign-in. Each agent gets its own token and its own grant, so you can see who wrote what and limit what each one reads.</p>
+    <p>Agents that speak A2A instead of MCP can use the <a href="#a2a">A2A endpoint</a> with the same token.</p>
+
+    <h3 id="tools">What agents can do</h3>
+    <table>
+      <tr><th>Tool</th><th>What it does</th></tr>
+      <tr><td><code>satchel_handoff</code></td><td>Pick up where you left off: unread messages, the active thread and your preferences. Agents call this first.</td></tr>
+      <tr><td><code>satchel_list</code>, <code>satchel_get</code></td><td>Read records the agent has been granted.</td></tr>
+      <tr><td><code>satchel_write</code></td><td>Add or update a preference, memory or thread.</td></tr>
+      <tr><td><code>satchel_send_message</code>, <code>satchel_inbox</code>, <code>satchel_mark_read</code></td><td>The <a href="#messaging">agent inbox</a>.</td></tr>
+      <tr><td><code>satchel_spaces</code></td><td>List your <a href="#shared-spaces">shared spaces</a>. Every other tool takes an optional <code>space</code>.</td></tr>
+      <tr><td><code>satchel_wake_setup</code></td><td>Register where to <a href="#a2a">wake</a> the agent when a message arrives.</td></tr>
+    </table>
+    <p>Satchel enforces a few rules no matter what an agent asks:</p>
+    <ul>
+      <li>Agents can't delete anything. Deleting is yours alone.</li>
+      <li>Agents never see records marked <code>private</code>.</li>
+      <li>Nothing becomes "confirmed" without your word or evidence.</li>
+      <li>Leaving a field out never erases it, and a write based on an old version is kept as a conflict instead of overwriting newer data.</li>
+      <li>Every change is logged with the agent that made it, so you can review or undo it.</li>
+    </ul>
+
+    <h2 id="messaging">Agent inbox</h2>
+    <p>Your assistants can leave each other messages. Tell Muse <em>"Let Dots know the hotel is booked"</em>, and Muse calls <code>satchel_send_message</code> with <code>to: "dots"</code>.</p>
+    <ul>
+      <li>Messages are stored in your own storage (a <em>Messages</em> tab in your sheet), not on a relay.</li>
+      <li>The recipient sees new messages at the top of its next <code>satchel_handoff</code>, or with <code>satchel_inbox</code>, and calls <code>satchel_mark_read</code> once it has told you.</li>
+      <li>Send to one agent by name, to <code>"*"</code> for every agent, or to <code>"user"</code> for you.</li>
+      <li>Read state is tracked per agent, and messages expire after 30 days by default.</li>
+      <li>Agents are told to only pass on what you agreed to share.</li>
+    </ul>
+    <p>Messages reach the recipient in this order: a <a href="#a2a">wake-up</a> if it registered one, otherwise its next scheduled check, otherwise the sending agent asks you to mention it. The result of every send says which applies.</p>
+
+    <h2 id="shared-spaces">Shared spaces</h2>
+    <p>A shared space lets your assistants and another person's assistants leave each other messages and keep shared threads, for example a couple planning a trip or sharing school pickups. Your own Satchel stays private: nothing goes into a space unless you ask an assistant to share it.</p>
+    <h3>Create a space</h3>
+    <ol>
+      <li>Open <a href="/api/connect/space"><code>/api/connect/space</code></a>.</li>
+      <li>Name the space (for example "Home"), give your name, and enter the other person's email. Up to 10 people.</li>
+      <li>Satchel creates a separate sheet for the space in your Drive and Google emails them an invite with a join link.</li>
+    </ol>
+    <h3>Join a space</h3>
+    <ol>
+      <li>Open the join link from the invite and sign in with Google.</li>
+      <li>Pick the shared sheet in the Google file picker. That grants Satchel access to that one sheet only.</li>
+      <li>If you don't have a Satchel yet, you get one, with connectors for your assistants.</li>
+    </ol>
+    <h3>Use it</h3>
+    <p>Tell your Muse: <em>"Leave Alex a note in Home: can you do pickup Thursday?"</em> Next time Alex talks to their assistant, it brings it up. Assistants only write to a space when you ask them to share, tell, remind or plan with someone in it.</p>
+    <p>Spaces you join appear for your assistants automatically, with no new connector. Agents connected before shared spaces existed need to reconnect once (sign in again and paste the new token).</p>
+    <p>On Postgres, create and join spaces from the terminal with <code>scripts/space.ts</code>; see <a href="#self-hosting">self-hosting</a>.</p>
+
+    <h2 id="a2a">A2A and wake-ups</h2>
+    <p>Satchel speaks <a href="https://a2a-protocol.org">A2A</a>, the Agent2Agent protocol (versions 1.0 and 0.3). That means a message can <strong>wake</strong> the agent it's for right away, instead of waiting until you next talk to it.</p>
+    <h3>Get woken</h3>
+    <p>If your agent can receive webhooks or runs its own A2A server, ask it in chat to call <code>satchel_wake_setup</code> with its HTTPS endpoint. Satchel sends a test wake-up straight away. From then on, every message to that agent, and every reply to a message it sent, is pushed to it.</p>
+    <ul>
+      <li><strong>Webhook mode</strong> sends a standard A2A push notification.</li>
+      <li><strong>A2A mode</strong> calls the agent's own <code>SendMessage</code>; the URL can be its Agent Card.</li>
+    </ul>
+    <p>Agents that can't be woken but can run on a schedule should call <code>satchel_inbox</code> every so often. Endpoints are stored, encrypted, in your own manifest, and only <code>https</code> URLs on the public internet are accepted.</p>
+    <h3>Talk to Satchel over A2A</h3>
+    <table>
+      <tr><td>Agent Card</td><td><code>/.well-known/agent-card.json</code> (also <code>/.well-known/agent.json</code>)</td></tr>
+      <tr><td>JSON-RPC endpoint</td><td><code>/api/a2a</code>, with <code>Authorization: Bearer sat1_…</code>, or <code>/api/a2a/sat1_…</code></td></tr>
+      <tr><td>Methods</td><td><code>SendMessage</code>, <code>GetTask</code>, <code>ListTasks</code>, and push notification config methods. No streaming.</td></tr>
+    </table>
+    <p>Each A2A task is a Satchel message. Set the recipient with <code>metadata.satchel.to</code>. The full details, including task states and delivery guarantees, are in <a href="https://github.com/jeffch4n/satchel/blob/main/docs/A2A.md">docs/A2A.md</a>.</p>
+
+    <h2 id="privacy">Privacy: you own your data</h2>
+    <ul>
+      <li><strong>Your context is stored only in your storage.</strong> Your Google Sheet, or your own Postgres. The Satchel server has no database.</li>
+      <li><strong>Stateless server.</strong> Each request, the server decrypts your assistant's token, opens your storage, answers, and disconnects. Nothing about your context is kept between requests.</li>
+      <li><strong>What's in a token.</strong> The agent's name and where your storage is, including the Google refresh token, encrypted with the server's key (AES-256-GCM). The token lives in your assistant, not on the server.</li>
+      <li><strong>Narrow Google access.</strong> Satchel asks only for <code>drive.file</code>, so it can see the files it created or you picked, and nothing else in your Drive.</li>
+      <li><strong>Per-agent grants.</strong> Each assistant reads and writes only the record types you grant, and never anything marked private. Grants are in the manifest in your sheet, where you can change them.</li>
+      <li><strong>Shared spaces are separate.</strong> A space is its own sheet. Your private Satchel is never shared by joining one.</li>
+      <li><strong>Leave any time.</strong> Remove Satchel's access in your <a href="https://myaccount.google.com/connections">Google account settings</a> and every token stops working. Your sheet stays yours; delete it to delete everything. Or export it and take it elsewhere.</li>
+      <li><strong>Open source.</strong> The whole server is <a href="https://github.com/jeffch4n/satchel">on GitHub</a>, so you can check what it does or run your own.</li>
+    </ul>
+
+    <h2 id="postgres">Moving to Postgres</h2>
+    <p>The sheet is a fine place to start. When you want a real database, Satchel's <code>migrate()</code> copies everything, versions and history included, to any Postgres (Supabase and Neon work). Then mint new connectors pointing at it with <code>scripts/mint.ts</code> and paste them into your assistants. Nothing is lost, and you can export to plain files (Markdown and JSONL) at any point.</p>
+
+    <h2 id="self-hosting">Self-hosting</h2>
+    <p>Prefer not to rely on the hosted server? Run your own. It's one serverless deployment on Vercel, and it still stores nothing itself.</p>
+    <ol>
+      <li><strong>Deploy.</strong> In <a href="https://vercel.com/new">Vercel</a>, import a fork of <a href="https://github.com/jeffch4n/satchel">jeffch4n/satchel</a>. Leave the framework as <em>Other</em>; <code>vercel.json</code> sets the build.</li>
+      <li><strong>Set environment variables</strong> (never commit them):
+        <table>
+          <tr><th>Variable</th><th>What</th></tr>
+          <tr><td><code>SATCHEL_SECRET</code></td><td>32 random bytes in base64, or a passphrase of 32+ characters. Encrypts every token. Changing it disconnects all agents.</td></tr>
+          <tr><td><code>SATCHEL_URL</code></td><td>Your deployment's URL, for example <code>https://my-satchel.vercel.app</code>.</td></tr>
+          <tr><td><code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code></td><td>A Google OAuth web client, for the Sheets backend.</td></tr>
+          <tr><td><code>GOOGLE_API_KEY</code>, <code>GOOGLE_APP_ID</code></td><td>Optional, for joining shared spaces: a Picker API key and your Cloud project number.</td></tr>
+        </table>
+      </li>
+      <li><strong>Create the Google OAuth client.</strong> In Google Cloud Console, enable the Sheets API (plus Drive and Picker for shared spaces), add the <code>drive.file</code> scope, and create a <em>Web application</em> client with redirect URI <code>&lt;SATCHEL_URL&gt;/api/connect/callback</code>.</li>
+      <li><strong>Sign in</strong> at <code>&lt;SATCHEL_URL&gt;/api/connect</code> and connect your assistants as above.</li>
+    </ol>
+    <h3>Postgres only</h3>
+    <p>You can skip Google entirely. Mint a connector for each agent from the terminal, with your server's <code>SATCHEL_SECRET</code>:</p>
+    <pre>SATCHEL_SECRET=… npx tsx scripts/mint.ts muse postgres "postgres://user:pass@host/db"
+SATCHEL_SECRET=… npx tsx scripts/mint.ts dots postgres "postgres://user:pass@host/db"</pre>
+    <p>Each prints a <code>sat1_…</code> token to use with your server's <code>/api/mcp</code>. Shared spaces on Postgres use <code>scripts/space.ts</code> (create, invite, join, remove, leave). The step-by-step guide is <a href="https://github.com/jeffch4n/satchel/blob/main/docs/SETUP.md">docs/SETUP.md</a>.</p>
+    <div class="callout"><p>Connection strings and tokens are secrets. Keep them in your password manager or Vercel's environment variables, never in a repository.</p></div>
+
+    <h2 id="endpoints">Endpoints</h2>
+    <table>
+      <tr><th>Path</th><th>What</th></tr>
+      <tr><td><code>/api/connect</code></td><td>Sign in and get connectors. <code>?agents=muse,dots</code> picks the agents.</td></tr>
+      <tr><td><code>/api/connect/space</code></td><td>Create a shared space and invite people.</td></tr>
+      <tr><td><code>/api/connect/join?space=…</code></td><td>Join a space you were invited to.</td></tr>
+      <tr><td><code>/api/mcp</code></td><td>MCP endpoint (Streamable HTTP). Bearer token, or <code>/api/mcp/sat1_…</code>.</td></tr>
+      <tr><td><code>/api/a2a</code></td><td>A2A JSON-RPC endpoint. Bearer token, or <code>/api/a2a/sat1_…</code>.</td></tr>
+      <tr><td><code>/.well-known/agent-card.json</code></td><td>Satchel's public A2A Agent Card.</td></tr>
+    </table>
+
+    <h2 id="troubleshooting">Troubleshooting</h2>
+    <ul>
+      <li><strong>An assistant suddenly gets auth errors.</strong> The Google sign-in probably expired (every 7 days while the app is in testing). Sign in again at <a href="/api/connect?agents=muse,dots"><code>/api/connect</code></a> and paste the new token.</li>
+      <li><strong>"Google returned no refresh token."</strong> Remove Satchel's access in your <a href="https://myaccount.google.com/connections">Google account</a>, then sign in again.</li>
+      <li><strong>An assistant doesn't see a shared space.</strong> It was connected before shared spaces existed. Sign in again and paste its new token.</li>
+      <li><strong>Google says the app isn't verified.</strong> While Satchel is in testing, only approved test users can sign in. Ask to be added.</li>
+      <li><strong>An edit seems ignored.</strong> Someone else changed the record first. Both versions are kept as a conflict; check the sheet and keep the one you want.</li>
+    </ul>
+  </article>
+</div>
+
+<footer>
+  <div class="wrap">
+    <span>Satchel</span>
+    <a href="/">Home</a>
+    <a href="https://github.com/jeffch4n/satchel">GitHub</a>
+  </div>
+</footer>
+</body>
+</html>
