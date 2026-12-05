@@ -41,10 +41,19 @@ async function setup() {
       return { adapter: new SheetsAdapter(sheet, { cache: true }) };
     },
   };
-  const credential = (agent: string) =>
+  const credential = (agent: string, kid?: string) =>
     sealCredential(
-      { v: 1, agent, storage: { kind: "google-sheets", spreadsheetId: "sheet-1", refreshToken: "rt" }, iat: "2026-12-03T00:00:00Z" },
+      { v: 1, agent, kid, storage: { kind: "google-sheets", spreadsheetId: "sheet-1", refreshToken: "rt" }, iat: "2026-12-03T00:00:00Z" },
       key,
+    );
+  const call = (cred: string) =>
+    handleMcpRequest(
+      new Request("https://satchel.test/api/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${cred}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "satchel_list", arguments: {} } }),
+      }),
+      deps,
     );
   const connect = async (agent: string, viaUrl = false) => {
     const cred = credential(agent);
@@ -58,7 +67,7 @@ async function setup() {
     return client;
   };
   const text = (res: unknown) => ((res as { content: { text: string }[] }).content[0].text);
-  return { owner, sheet, deps, credential, trip: trip.record as ThreadRecord, connect, text, opened: () => opened };
+  return { owner, sheet, deps, credential, call, trip: trip.record as ThreadRecord, connect, text, opened: () => opened };
 }
 
 describe("MCP server", () => {
@@ -148,10 +157,27 @@ describe("MCP server", () => {
     expect(unconfirmed.isError).toBe(true);
   });
 
-  it("gives an ungranted agent nothing", async () => {
-    const { connect, text } = await setup();
-    const client = await connect("stranger");
-    expect(JSON.parse(text(await client.callTool({ name: "satchel_list", arguments: {} })))).toEqual([]);
+  it("refuses an agent that has no grant, with a reason", async () => {
+    const { call, credential } = await setup();
+    const res = await call(credential("stranger"));
+    expect(res.status).toBe(401);
+    expect(await res.text()).toContain("disconnected");
+  });
+
+  it("retires an old key once the grant's key is replaced, and stops a disconnected agent", async () => {
+    const { owner, call, credential } = await setup();
+    const grant = (await owner.access("grok"))!;
+    expect((await call(credential("grok"))).status).toBe(200); // grants made before key ids accept any key
+    await owner.grant({ ...grant, tokenId: "k1" });
+    expect((await call(credential("grok", "k1"))).status).toBe(200);
+    await owner.grant({ ...grant, tokenId: "k2" });
+    const old = await call(credential("grok", "k1"));
+    expect(old.status).toBe(401);
+    expect(await old.text()).toContain("replaced");
+    expect((await call(credential("grok"))).status).toBe(401);
+    expect((await call(credential("grok", "k2"))).status).toBe(200);
+    await owner.revoke("grok");
+    expect((await call(credential("grok", "k2"))).status).toBe(401);
   });
 
   it("accepts the credential in the URL for clients that only take a URL", async () => {

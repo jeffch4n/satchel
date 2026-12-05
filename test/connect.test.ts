@@ -66,10 +66,44 @@ async function start(d: ConnectDeps, query = "") {
   return { res, state: location.searchParams.get("state")!, cookie, location };
 }
 
+/** Follow a callback's redirect to the manage page with the session cookie it set. */
+async function landOnManage(d: ConnectDeps, res: Response) {
+  expect(res.status).toBe(303);
+  const session = res.headers.getSetCookie().find((c) => c.startsWith("satchel_session="))!.split(";")[0];
+  const location = res.headers.get("location")!;
+  const page = await (await handleConnect(new Request(`${base}${location}`, { headers: { cookie: session } }), d)).text();
+  return { session, location, page };
+}
+
+const keysIn = (page: string) => [...new Set([...page.matchAll(/(sat1_[A-Za-z0-9_-]+)/g)].map((m) => m[1]))];
+
+async function connect(d: ConnectDeps, query: string) {
+  const { state, cookie } = await start(d, query);
+  const res = await handleConnect(new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(state)}`, { headers: { cookie } }), d);
+  return landOnManage(d, res);
+}
+
+const act = (d: ConnectDeps, session: string, fields: Record<string, string>, origin = base) =>
+  handleConnect(
+    new Request(`${base}/api/connect/manage`, { method: "POST", headers: { cookie: session, origin }, body: new URLSearchParams(fields) }),
+    d,
+  );
+
 describe("browser sign-in", () => {
+  it("shows an assistant picker before sign-in", async () => {
+    const { d } = deps();
+    const res = await handleConnect(new Request(`${base}/api/connect`), d);
+    expect(res.status).toBe(200);
+    const page = await res.text();
+    expect(page).toContain('name="agent" value="muse" checked');
+    expect(page).toContain('name="agent" value="dots" checked');
+    expect(page).toContain('value="claude"');
+    expect(page).toContain("hasn't verified this app");
+  });
+
   it("sends the user to Google with a sealed state and a bound cookie", async () => {
     const { d } = deps();
-    const { res, state, cookie, location } = await start(d, "?agents=grok,Muse,bad name!");
+    const { res, state, cookie, location } = await start(d, "?agent=muse&agent=dots&other=Grok Bot, bad name!");
     expect(res.status).toBe(302);
     expect(location.searchParams.get("redirect_uri")).toBe(`${base}/api/connect/callback`);
     expect(state.startsWith("st1_")).toBe(true);
@@ -77,45 +111,85 @@ describe("browser sign-in", () => {
     expect(res.headers.get("set-cookie")).toContain("HttpOnly");
   });
 
-  it("creates the sheet, grants agents and shows a working connector for each", async () => {
+  it("creates the sheet, grants the picked agents and shows working setup for each", async () => {
     const { d, sheet: firstSheet, redirect } = deps();
-    const { state, cookie } = await start(d, "?agents=grok,muse");
-    const res = await handleConnect(
-      new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(state)}`, { headers: { cookie } }),
-      d,
-    );
-    expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("no-store");
+    const { location, page } = await connect(d, "?agent=muse&agent=dots&other=Grok Bot");
     expect(redirect()).toBe(`${base}/api/connect/callback`);
-    const page = await res.text();
+    expect(location).toContain("added=muse%2Cdots%2Cgrok-bot");
     expect(page).toContain("docs.google.com/spreadsheets/d/sheet-1-refresh-xyz");
-    const sheet = firstSheet()!;
+    expect(page).toContain("You're set up");
+    expect(page).toContain("API key"); // the key is labelled the way assistants ask for it
+    expect(page).toContain("Handoff for Dots");
+    expect(page).toContain("Try Satchel"); // Dots' handoff carries the starter thread
 
-    const tokens = [...page.matchAll(/<code class="secret">(sat1_[A-Za-z0-9_-]+)<\/code>/g)].map((m) => m[1]);
-    expect(tokens).toHaveLength(2);
-    const creds = tokens.map((t) => openCredential(t, key));
-    expect(creds.map((c) => c.agent)).toEqual(["grok", "muse"]);
-    expect(creds[0].storage).toEqual({ kind: "google-sheets", spreadsheetId: "sheet-1-refresh-xyz", refreshToken: "refresh-xyz" });
+    const creds = keysIn(page).map((t) => openCredential(t, key));
+    expect([...new Set(creds.map((c) => c.agent))].sort()).toEqual(["dots", "grok-bot", "muse"]);
+    const muse = creds.find((c) => c.agent === "muse")!;
+    expect(muse.storage).toEqual({ kind: "google-sheets", spreadsheetId: "sheet-1-refresh-xyz", refreshToken: "refresh-xyz" });
 
-    const satchel = new Satchel(new SheetsAdapter(sheet));
-    expect((await satchel.list("muse")).map((r) => r.title)).toEqual(["Try Satchel"]);
-    expect((await satchel.storage.getManifest())?.grants.map((g) => g.agent)).toEqual(["grok", "muse"]);
-    expect((await satchel.list(USER))).toHaveLength(1);
+    const satchel = new Satchel(new SheetsAdapter(firstSheet()!));
+    const grants = (await satchel.storage.getManifest())!.grants;
+    expect(grants.map((g) => g.agent)).toEqual(["muse", "dots", "grok-bot"]);
+    expect(muse.kid).toBe(grants[0].tokenId);
+    expect(await satchel.list(USER)).toHaveLength(1);
   });
 
-  it("signing in again reuses the sheet and adds the new agents", async () => {
+  it("signing in again reuses the sheet, keeps existing keys and adds the new agents", async () => {
     const { d, google, sheet } = deps();
-    const first = await start(d, "?agents=grok,muse");
-    await handleConnect(new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(first.state)}`, { headers: { cookie: first.cookie } }), d);
-    const again = await start(d, "?agents=dots,muse");
-    const res = await handleConnect(new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(again.state)}`, { headers: { cookie: again.cookie } }), d);
-    const page = await res.text();
-    expect(google.sheets.size).toBe(1);
-    const tokens = [...page.matchAll(/<code class="secret">(sat1_[A-Za-z0-9_-]+)<\/code>/g)].map((m) => m[1]);
-    expect(tokens.map((t) => openCredential(t, key).agent)).toEqual(["dots", "muse"]);
+    await connect(d, "?agents=grok,muse");
     const satchel = new Satchel(new SheetsAdapter(sheet()!));
-    expect((await satchel.storage.getManifest())?.grants.map((g) => g.agent).sort()).toEqual(["dots", "grok", "muse"]);
+    const before = (await satchel.storage.getManifest())!.grants.find((g) => g.agent === "muse")!.tokenId;
+    const { page } = await connect(d, "?agents=dots,muse");
+    expect(google.sheets.size).toBe(1);
+    expect(page).not.toContain("You're set up");
+    const grants = (await satchel.storage.getManifest())!.grants;
+    expect(grants.map((g) => g.agent).sort()).toEqual(["dots", "grok", "muse"]);
+    expect(grants.find((g) => g.agent === "muse")!.tokenId).toBe(before);
     expect(await satchel.list(USER)).toHaveLength(1);
+  });
+
+  it("lets a returning user sign in just to manage", async () => {
+    const { d } = deps();
+    await connect(d, "?agents=muse");
+    const { location, page } = await connect(d, "?action=manage");
+    expect(location).toBe("/api/connect/manage");
+    expect(keysIn(page).map((t) => openCredential(t, key).agent)).toContain("muse");
+  });
+
+  it("replaces a key, disconnects an agent, adds one, and saves a Dots note", async () => {
+    const { d, sheet } = deps();
+    const { session } = await connect(d, "?agents=muse,dots");
+    const satchel = new Satchel(new SheetsAdapter(sheet()!));
+    const kid = async (agent: string) => (await satchel.storage.getManifest())!.grants.find((g) => g.agent === agent)?.tokenId;
+
+    const old = await kid("muse");
+    const replaced = await act(d, session, { action: "replace", agent: "muse" });
+    expect(replaced.status).toBe(303);
+    expect(replaced.headers.get("location")).toContain("show=muse");
+    expect(await kid("muse")).not.toBe(old);
+
+    await act(d, session, { action: "disconnect", agent: "muse" });
+    expect(await kid("muse")).toBeUndefined();
+
+    await act(d, session, { action: "add", agent: "claude", other: "dots" });
+    expect((await satchel.storage.getManifest())!.grants.map((g) => g.agent)).toEqual(["dots", "claude"]);
+
+    await act(d, session, { action: "note", agent: "dots", text: "Booked Hotel B for Apr 3\nNon-refundable" });
+    const note = (await satchel.list(USER, "memory"))[0];
+    expect(note).toMatchObject({ title: "Booked Hotel B for Apr 3", source: { agent: "dots" } });
+
+    expect((await act(d, session, { action: "disconnect", agent: "dots" }, "https://evil.test")).status).toBe(403);
+    expect(await kid("dots")).toBeDefined();
+  });
+
+  it("asks a signed-out visitor to sign in, and signs out", async () => {
+    const { d } = deps();
+    expect(await (await handleConnect(new Request(`${base}/api/connect/manage`), d)).text()).toContain("Sign in to manage");
+    const forged = await handleConnect(new Request(`${base}/api/connect/manage`, { headers: { cookie: "satchel_session=ss1_forged" } }), d);
+    expect(await forged.text()).toContain("Sign in to manage");
+    const { session } = await connect(d, "?agents=muse");
+    const out = await act(d, session, { action: "signout" });
+    expect(out.headers.get("set-cookie")).toContain("Max-Age=0");
   });
 
   it("tops up an older grant when the agent connects again, and lets it suggest preferences", async () => {
@@ -135,8 +209,8 @@ describe("browser sign-in", () => {
 
   it("rejects a callback without the matching cookie", async () => {
     const { d } = deps();
-    const { state } = await start(d);
-    const other = await start(d);
+    const { state } = await start(d, "?agents=muse");
+    const other = await start(d, "?agents=muse");
     const res = await handleConnect(
       new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(state)}`, { headers: { cookie: other.cookie } }),
       d,
@@ -146,7 +220,7 @@ describe("browser sign-in", () => {
 
   it("rejects a forged state", async () => {
     const { d } = deps();
-    const { cookie } = await start(d);
+    const { cookie } = await start(d, "?agents=muse");
     const res = await handleConnect(new Request(`${base}/api/connect/callback?code=good-code&state=st1_forged`, { headers: { cookie } }), d);
     expect(res.status).toBe(400);
   });
@@ -179,7 +253,7 @@ describe("shared spaces in the browser", () => {
     const page = await made.text();
     expect(made.status).toBe(200);
     expect(page).toContain("Home is ready");
-    expect(page).toContain("Connect your assistants"); // Jeff had no Satchel yet, so one was made
+    expect(page).toContain("Set up your assistants"); // Jeff had no Satchel yet, so one was made
     expect(google.shared).toHaveLength(1);
     expect(google.shared[0]).toMatchObject({ email: "alex@example.com" });
     const spaceId = google.shared[0].id;

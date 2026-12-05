@@ -4,7 +4,7 @@ import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel } from "../core/satchel.js";
 import { PostgresAdapter } from "../adapters/postgres.js";
 import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
-import { InvalidCredentialError, openCredential, openTarget, parseKey, type StorageTarget } from "./credentials.js";
+import { credentialProblem, InvalidCredentialError, openCredential, openTarget, parseKey, type StorageTarget } from "./credentials.js";
 import { buildMcpServer, type SpaceHandle } from "./tools.js";
 
 export interface OpenedStorage {
@@ -98,7 +98,13 @@ export async function handleMcpRequest(req: Request, deps: HandlerDeps): Promise
     const satchel = new Satchel(storage.adapter);
     // Only tool calls touch storage. initialize, tools/list and notifications
     // are answered without reading the user's sheet, which saves quota.
-    const shared = (await callsTools(req)) ? await sharedSpaces(satchel, cred.agent, deps, opened) : [];
+    let shared: SpaceHandle[] = [];
+    if (await callsTools(req)) {
+      // A disconnected agent or a replaced key is refused here, with a reason the agent can pass on.
+      const problem = credentialProblem(cred, await satchel.storage.getManifest());
+      if (problem) return unauthorized(problem);
+      shared = await sharedSpaces(satchel, cred.agent, deps, opened);
+    }
     const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless

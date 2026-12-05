@@ -25,7 +25,7 @@ While the app is in Testing mode, Google expires the sign-in after 7 days. That'
 
 ## 3. Sign in
 
-Open `<SATCHEL_URL>/api/connect` in your browser and sign in with Google. To choose agents, add `?agents=grok,grok-bot,muse`.
+Open `<SATCHEL_URL>/api/connect` in your browser, pick your assistants and sign in with Google. You land on `/api/connect/manage`, which shows setup steps and keys for each assistant and lets you replace a key or disconnect one later. `?agents=muse,dots` skips the picker.
 
 It creates a **Satchel** spreadsheet in your Drive, grants each agent access, adds a starter thread, and shows a connector for each agent once. Treat each one like a password.
 
