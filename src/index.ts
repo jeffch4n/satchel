@@ -7,6 +7,7 @@ export * from "./core/handoff.js";
 export * from "./server/credentials.js";
 export * from "./server/handler.js";
 export * from "./server/connect.js";
+export { handleOAuth, oauthDepsFromEnv, type OAuthDeps } from "./server/oauth.js";
 export * from "./server/spaces.js";
 export { PRIVATE_SPACE, type SpaceHandle } from "./server/tools.js";
 export { buildMcpServer } from "./server/tools.js";

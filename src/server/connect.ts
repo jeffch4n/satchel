@@ -7,7 +7,7 @@ import { handoffText } from "../core/handoff.js";
 import type { AgentGrant, ThreadRecord } from "../core/types.js";
 import { openJson, openTarget, parseKeys, sealCredential, sealJson, type KeyRing } from "./credentials.js";
 import { createSpace, joinSpace, leaveSpace } from "./spaces.js";
-import { agentId, agentName, agentPicker, esc, field, guideFor, listNames, page } from "./setup.js";
+import { agentId, agentName, agentPicker, esc, field, guideForGrant, listNames, page } from "./setup.js";
 
 /**
  * Browser flows for beginners, all on Google Sheets:
@@ -227,7 +227,7 @@ export async function handleConnect(req: Request, deps: ConnectDeps): Promise<Re
     }
     if (path.endsWith("/connect") && !url.searchParams.has("action") && !agentsFrom(url.searchParams).length) {
       if (readSession(req, deps)) return redirect("/api/connect/manage");
-      return pickerPage(url.searchParams.has("agent") || url.searchParams.has("other") ? "Pick at least one assistant." : "");
+      return pickerPage(deps.baseUrl, url.searchParams.has("agent") || url.searchParams.has("other") ? "Pick at least one assistant." : "");
     }
     return startSignIn(url, deps, redirectUri);
   } catch (err) {
@@ -428,19 +428,24 @@ async function finishJoin(req: Request, deps: ConnectDeps): Promise<Response> {
 
 /**
  * Find or create the user's private Satchel sheet, and connect `agents`,
- * keeping any agent already connected as it is.
+ * keeping any agent already connected as it is (including its key). `label`
+ * is the name to show, used when an MCP client connects by OAuth.
  */
-async function setUpPrivate(google: GoogleSession, agents: string[]): Promise<{ spreadsheetId: string; created: boolean }> {
+export async function connectAgents(
+  google: GoogleSession,
+  agents: { id: string; label?: string }[],
+): Promise<{ spreadsheetId: string; created: boolean }> {
   const existing = await google.findPrivateSheet();
   const spreadsheetId = existing ?? (await google.createSheet("Satchel", "private"));
   const satchel = new Satchel(google.openSheet(spreadsheetId));
   await satchel.init();
   // Connecting an agent again tops its grant up to the defaults, keeping anything extra it had and its key.
   const grants = (await satchel.storage.getManifest())?.grants ?? [];
-  for (const agent of agents) {
+  for (const { id: agent, label } of agents) {
+    if (!agent || agent === USER) continue;
     const prev = grants.find((g) => g.agent === agent);
     if (!prev) {
-      await satchel.grant(newGrant(agent));
+      await satchel.grant(newGrant(agent, label));
       continue;
     }
     const union = (a: readonly string[], b: readonly string[]) => [...new Set([...b, ...a])];
@@ -448,6 +453,7 @@ async function setUpPrivate(google: GoogleSession, agents: string[]): Promise<{ 
       ...prev,
       read: union(DEFAULT_GRANT.read, prev.read) as AgentGrant["read"],
       write: union(DEFAULT_GRANT.write, prev.write) as AgentGrant["write"],
+      ...(label ? { label } : {}),
     });
   }
   if (!existing) {
@@ -465,8 +471,22 @@ async function setUpPrivate(google: GoogleSession, agents: string[]): Promise<{ 
   return { spreadsheetId, created: !existing };
 }
 
+/** Find or create the user's private Satchel sheet, and connect `agents`. */
+async function setUpPrivate(google: GoogleSession, agents: string[]): Promise<{ spreadsheetId: string; created: boolean }> {
+  return connectAgents(
+    google,
+    agents.map((id) => ({ id })),
+  );
+}
+
 const newKeyId = () => randomBytes(9).toString("base64url");
-const newGrant = (agent: string): AgentGrant => ({ agent, read: [...DEFAULT_GRANT.read], write: [...DEFAULT_GRANT.write], tokenId: newKeyId() });
+const newGrant = (agent: string, label?: string): AgentGrant => ({
+  agent,
+  read: [...DEFAULT_GRANT.read],
+  write: [...DEFAULT_GRANT.write],
+  tokenId: newKeyId(),
+  ...(label ? { label } : {}),
+});
 
 /** A key for this agent's current grant. Every key minted for the same key id is equivalent. */
 function mintKey(deps: ConnectDeps, session: Session, grant: AgentGrant): string {
@@ -482,10 +502,12 @@ function mintKey(deps: ConnectDeps, session: Session, grant: AgentGrant): string
   );
 }
 
-function pickerPage(error = ""): Response {
+function pickerPage(baseUrl: string, error = ""): Response {
+  const endpoint = `${baseUrl}/api/mcp`;
   return html(`
     <h1>Connect your assistants</h1>
-    <p class="lede">Pick the assistants you use. Each one gets its own key, so you can see who wrote what and disconnect any of them later.</p>
+    <div class="callout ok"><p><strong>Connecting Claude, Cursor, or ChatGPT?</strong> Skip this form. Add <code>${esc(endpoint)}</code> as a remote MCP server and sign in with Google when the browser opens. The assistant then shows up on <a href="/api/connect/manage">Your Satchel</a> under its own name.</p></div>
+    <p class="lede">Use this form when an assistant asks for a key, or for Dots, which doesn't support MCP yet. Each one gets its own key, so you can see who wrote what and disconnect any of them later.</p>
     ${error ? `<div class="callout warn"><p>${esc(error)}</p></div>` : ""}
     <form method="get" action="/api/connect">
       ${agentPicker({ checked: SUGGESTED_AGENTS })}
@@ -556,7 +578,7 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
 
   const cards = await Promise.all(
     manifest.grants.map(async (grant) => {
-      const guide = guideFor(grant.agent);
+      const guide = guideForGrant(grant.agent, grant.label);
       const key = mintKey(deps, session, grant);
       let handoff: string | undefined;
       if (guide.method === "paste") {
@@ -567,8 +589,9 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
       const a = esc(grant.agent);
       const seen = lastSeen.get(grant.agent);
       const seenBadge = seen ? `<span class="badge ok">Active ${esc(relativeTime(seen))}</span>` : "";
+      const signedIn = grant.oauthRefreshId ? `<span class="badge ok">Signed in</span>` : "";
       return `<details class="agent" id="agent-${a}"${open ? " open" : ""}>
-        <summary><h3>${esc(guide.name)}<span class="badge${added.has(grant.agent) ? " new" : ""}">${added.has(grant.agent) ? "New" : guide.method === "paste" ? "Copy-paste" : "MCP"}</span>${seenBadge}</h3></summary>
+        <summary><h3>${esc(guide.name)}<span class="badge${added.has(grant.agent) ? " new" : ""}">${added.has(grant.agent) ? "New" : guide.method === "paste" ? "Copy-paste" : "MCP"}</span>${signedIn}${seenBadge}</h3></summary>
         <div class="body">
           ${guide.steps({ endpoint, key, urlOnly: `${endpoint}/${key}`, handoff, id: grant.agent })}
           <p class="access">${esc(accessText(grant))}</p>
@@ -911,7 +934,7 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
   const agent = agentId(String(form.get("agent") ?? "")) ?? "";
   const grant = manifest.grants.find((g) => g.agent === agent);
   if (!grant) return back({ notice: "That assistant isn't connected." });
-  const name = agentName(agent);
+  const name = grant.label || agentName(agent);
   if (action === "replace") {
     await satchel.grant({ ...grant, tokenId: newKeyId() });
     return back({ show: agent, ok: `${name} has a new key. The old one stopped working, so paste the new one into ${name}.` });

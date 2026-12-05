@@ -1,8 +1,8 @@
 import { ALL_AGENTS, Satchel, ValidationError, AccessDeniedError } from "../core/satchel.js";
 import type { MessageRecord } from "../core/types.js";
-import { busy, credentialFrom, type HandlerDeps } from "../server/handler.js";
+import { bearerChallenge, busy, credentialFrom, publicOrigin, redactSecrets, tokenOrigins, type HandlerDeps } from "../server/handler.js";
 import { StorageBusyError } from "../adapters/sheets.js";
-import { credentialProblem, InvalidCredentialError, openCredential } from "../server/credentials.js";
+import { accessProblem, credentialProblem, InvalidCredentialError, openCredential } from "../server/credentials.js";
 import {
   contextOf,
   parseState,
@@ -106,14 +106,18 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
     });
   }
   const token = credentialFrom(req);
-  if (!token) return unauthorized("Missing Satchel credential");
+  const deny = (message: string, error?: "invalid_token") => unauthorized(req, deps, message, error);
+  if (!token) return deny("Missing Satchel credential");
   let cred;
   try {
     cred = openCredential(token, deps.key);
   } catch (err) {
-    if (err instanceof InvalidCredentialError) return unauthorized(err.message);
+    if (err instanceof InvalidCredentialError) return deny(err.message, "invalid_token");
     throw err;
   }
+  const blocked = accessProblem(cred, tokenOrigins(req, deps.baseUrl));
+  if (blocked === "expired") return deny("Access token expired", "invalid_token");
+  if (blocked === "audience") return deny("Token was not issued for this server", "invalid_token");
 
   let body: { jsonrpc?: string; id?: Id; method?: unknown; params?: unknown };
   try {
@@ -134,7 +138,7 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
     if (!op) throw new RpcError(E.methodNotFound, "Method not found");
     const satchel = new Satchel(storage.adapter);
     const problem = credentialProblem(cred, await satchel.storage.getManifest());
-    if (problem) return unauthorized(problem);
+    if (problem) return deny(problem, "invalid_token");
     const wake: WakeDeps = { key: deps.key, fetch: deps.fetch, resolve: deps.resolve };
     const result = await run(op, obj(body.params) ?? {}, { satchel, agent: cred.agent, v, wake });
     return rpc(id, { result }, v);
@@ -143,17 +147,24 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
     if (err instanceof RpcError) return rpc(id, { error: { code: err.code, message: err.message } }, v);
     if (err instanceof ValidationError) return rpc(id, { error: { code: E.invalidParams, message: err.message } }, v);
     if (err instanceof AccessDeniedError) return rpc(id, { error: { code: E.invalidParams, message: err.message } }, v);
-    console.error("A2A request failed", err);
+    console.error("[satchel/a2a]", redactSecrets((err as Error)?.message ?? "Internal error"));
     return rpc(id, { error: { code: E.internal, message: "Internal error" } }, v);
   } finally {
     await storage.close?.();
   }
 }
 
-const unauthorized = (message: string) =>
+const unauthorized = (req: Request, deps: HandlerDeps, message: string, error?: string) =>
   new Response(JSON.stringify({ error: message }), {
     status: 401,
-    headers: { "content-type": "application/json", "www-authenticate": "Bearer" },
+    headers: {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "www-authenticate": bearerChallenge(
+        publicOrigin(req, deps.baseUrl),
+        error ? { error, description: message } : undefined,
+      ),
+    },
   });
 
 interface Ctx {
