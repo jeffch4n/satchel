@@ -1,15 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import {
-  FakeSheetsClient,
-  handleConnect,
-  openCredential,
-  Satchel,
-  SheetsAdapter,
-  USER,
-  type ConnectDeps,
-  type GoogleSession,
-} from "../src/index.js";
+import { FakeSheetsClient, openCredential, Satchel, SheetsAdapter, USER } from "@jeffch4n/satchel-sdk";
+import { handleConnect, type ConnectDeps, type GoogleSession } from "../src/server/connect.js";
 
 const key = randomBytes(32);
 const base = "https://satchel.test";

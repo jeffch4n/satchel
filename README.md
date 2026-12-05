@@ -1,87 +1,31 @@
-# Satchel
+# Satchel (hosted app)
 
-Satchel keeps one body of context (preferences, memories and active threads) in sync across your always-on agents, such as Muse and Dots. The context lives in storage **you** own. Satchel never stores it.
+This is the private repository for the hosted Satchel app: the Google sign-in and onboarding flow, shared-space invites through the Google Picker, the website and user docs, and the Vercel deployment. It will also hold the setup app and billing.
 
-User docs and sign-in: https://satchel-orcin.vercel.app (docs at `/docs/`, source in `public/`).
+The engine (context format, Sheets and Postgres adapters, MCP server, A2A, shared spaces) is the public, Apache-2.0 [Satchel SDK](https://github.com/jeffch4n/satchel-sdk). Change the engine there, tag a release, then bump `@jeffch4n/satchel-sdk` in `package.json` here.
 
-## What's here (step 2: storage)
+Live at https://satchel-orcin.vercel.app (docs at `/docs/`).
+
+## What's here
 
 | Path | What it is |
 | --- | --- |
-| `src/core/types.ts` | Record types: `preference`, `memory`, `thread` (Decided / Still open / Next step), `message` (agent inbox) |
-| `src/core/adapter.ts` | `StorageAdapter`, the contract every backend implements |
-| `src/core/satchel.ts` | `Satchel`: merge rules, status rules, per-agent grants, privacy, conflicts |
-| `src/core/files.ts` | The portable file export (Markdown + front matter, JSONL log) and `migrate()` |
-| `src/adapters/sheets.ts` | Google Sheets backend for beginners: one spreadsheet, a tab per record type |
-| `src/adapters/postgres.ts` | Postgres backend for advanced users (works with Supabase and Neon) |
-| `src/adapters/memory.ts` | In-memory reference adapter |
-| `src/a2a/` | A2A: Agent Card, JSON-RPC endpoint, and wake-ups (push notifications) |
-| `test/conformance.ts` | The suite any adapter must pass, including your own |
-
-## Rules Satchel enforces
-
-- **Writers send the version they read.** A stale write is not applied. Both versions are kept, and `conflicts()` lists them for the user.
-- **Retries are safe.** The same idempotency key is never applied twice.
-- **Leaving a field out never erases it.** Deleting is a separate, explicit call.
-- **Only a user statement or evidence can confirm.** Setting `status: "confirmed"` needs `confirmedBy`.
-- **Agents see only what they're granted, and never `private` records.**
-- **Everything is logged**, with the agent that wrote it, so any change can be reviewed or undone.
-
-## Usage
-
-```ts
-import { Satchel, SheetsAdapter, GoogleSheetsClient, PostgresAdapter, migrate, USER } from "satchel";
-
-// Beginner: a Google Sheet in their own Drive (OAuth scope: drive.file)
-const spreadsheetId = await GoogleSheetsClient.create(auth);
-const satchel = new Satchel(new SheetsAdapter(new GoogleSheetsClient(auth, spreadsheetId)));
-await satchel.init();
-await satchel.grant({ agent: "grok", read: ["preference", "thread"], write: ["thread"] });
-
-await satchel.write(
-  { type: "thread", title: "Japan trip", decided: ["Apr 3 to 12", "Max $250/night"], open: ["Hotel A or B"], next: "Compare the two hotels" },
-  { agent: USER },
-);
-
-// Later, move to Postgres with nothing lost
-await migrate(satchel.storage, new PostgresAdapter({ connection: process.env.DATABASE_URL! }));
-```
+| `src/server/connect.ts` | Browser sign-in with Google, creating the user's sheet, issuing connectors, shared-space create and join |
+| `api/` | Vercel functions: `/api/mcp` and `/api/a2a` (from the SDK), `/api/connect` (this repo) |
+| `public/` | Landing page and user docs, served as static files |
+| `vercel.json` | Build and the `/.well-known/agent-card.json` rewrite |
+| `docs/SETUP.md` | Deploying this app with its Google Cloud setup |
 
 ## Develop
 
 ```sh
-npm install
+npm install        # also builds the SDK from its tagged release
 npm run typecheck
-DATABASE_URL=postgres://postgres:postgres@localhost/satchel_test npm test   # Postgres tests skip without it
+npm test
 ```
 
-## Writing your own adapter
+To work on the SDK and the app together, run `npm link` in a clone of `satchel-sdk`, then `npm link @jeffch4n/satchel-sdk` here.
 
-Implement `StorageAdapter` and run the conformance suite against it:
+## Deploy
 
-```ts
-import { conformance } from "./test/conformance.js";
-conformance("my-store", async () => new MyStoreAdapter(/* a fresh, empty store */));
-```
-
-## MCP server (step 3)
-
-Agents that support remote MCP (Grok, Grok Bot, Muse) connect to one stateless serverless function, `api/mcp/index.ts`. It keeps nothing between requests:
-
-1. The agent sends its Satchel credential (`Authorization: Bearer sat1_…`, or as the last URL segment for clients that only take a URL).
-2. The function decrypts it with `SATCHEL_SECRET` (AES-256-GCM). Inside are the agent's name and the user's own storage location and token.
-3. It connects to the user's Sheet or Postgres, applies the user's grants, answers, and disconnects.
-
-Tools: `satchel_handoff` (unread messages, decided, still open, next step, plus preferences), `satchel_list`, `satchel_get`, `satchel_write`, and the agent inbox: `satchel_send_message`, `satchel_inbox`, `satchel_mark_read`, `satchel_wake_setup`. A message is saved in the user's own storage and deleted once everyone it was for has read it. If the recipient registered an A2A endpoint, Satchel wakes it right away; otherwise the recipient sees it on its next check. With shared spaces (`satchel_spaces`, and a `space` argument on every tool), different people's assistants can message each other and share threads; see [docs/SHARED-SPACES.md](docs/SHARED-SPACES.md). Agents can't delete, can't read private records, and can't confirm anything without the user's word or evidence.
-
-## A2A
-
-Satchel is also an [A2A](https://a2a-protocol.org) agent (protocol 1.0, plus 0.3 for older agents). Its Agent Card is at `/.well-known/agent-card.json`, and its JSON-RPC endpoint is `/api/a2a`, with the same `sat1_` credential. Any A2A agent can leave a message in the user's inbox, and any agent that registers a push endpoint gets woken when a message arrives for it. See [docs/A2A.md](docs/A2A.md).
-
-Deploy on Vercel with three environment variables: `SATCHEL_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (see `.env.example`). Never commit real values: this repository is public, and CI runs a secret scan.
-
-To run the demo end to end, follow [docs/SETUP.md](docs/SETUP.md). The setup app will replace these steps for users.
-
-## Next: shared spaces
-
-[docs/SHARED-SPACES.md](docs/SHARED-SPACES.md) proposes how two people's agents (for example, a couple's Muses) share context through a shared Satchel while each keeps a private one.
+Vercel builds from `main`. Environment variables are listed in `.env.example`: `SATCHEL_SECRET`, `SATCHEL_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and for shared spaces `GOOGLE_API_KEY` and `GOOGLE_APP_ID`. Never commit real values. CI runs a secret scan.

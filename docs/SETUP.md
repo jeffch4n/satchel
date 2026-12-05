@@ -6,7 +6,7 @@ Nothing you create here goes in the repository. Secrets live only in Vercel's en
 
 ## 1. Deploy to Vercel
 
-1. In [Vercel](https://vercel.com/new), import the `satchel` repository. Leave the framework as **Other**; `vercel.json` already sets the build.
+1. In [Vercel](https://vercel.com/new), import the private `satchel` repository. Leave the framework as **Other**; `vercel.json` already sets the build.
 2. Under **Environment Variables**, add:
    - `SATCHEL_SECRET` (mark it **Sensitive**): a random passphrase of at least 32 characters, for example one your password manager generates, or 32 bytes in base64. If it ever leaks, replace it: every connector stops working and you sign in again.
    - `SATCHEL_URL`: the deployment's production URL, for example `https://satchel-abc.vercel.app`.
@@ -29,7 +29,7 @@ Open `<SATCHEL_URL>/api/connect` in your browser and sign in with Google. To cho
 
 It creates a **Satchel** spreadsheet in your Drive, grants each agent access, adds a starter thread, and shows a connector for each agent once. Treat each one like a password.
 
-Prefer a terminal? `npx tsx --env-file=.env scripts/connect-google.ts grok grok-bot muse` does the same, if you also add `http://127.0.0.1:8765/callback` as a redirect URI.
+Prefer a terminal? From a clone of the [SDK](https://github.com/jeffch4n/satchel-sdk), `npx tsx --env-file=.env scripts/connect-google.ts grok grok-bot muse` does the same, if you also add `http://127.0.0.1:8765/callback` as a redirect URI.
 
 ## 4. Add Satchel to each agent
 
@@ -60,12 +60,12 @@ A shared space lets your assistants and another person's assistants leave each o
 
 While your Google app is in Testing mode, add the other person as a test user too.
 
-Postgres users can do the same from the terminal with `scripts/space.ts` (create, invite, join, remove, leave).
+Postgres users can do the same from the terminal with the SDK's `scripts/space.ts` (create, invite, join, remove, leave).
 
 ## 7. Wake agents with A2A (optional)
 
-Satchel's A2A Agent Card is at `<SATCHEL_URL>/.well-known/agent-card.json`. An agent that can receive A2A push notifications can ask to be woken when a message arrives: in chat, ask it to call `satchel_wake_setup` with its HTTPS endpoint, or point its A2A client at the card and register a push notification config with the same Satchel token. Agents that can't be woken see messages on their next check. Details: [A2A.md](A2A.md).
+Satchel's A2A Agent Card is at `<SATCHEL_URL>/.well-known/agent-card.json`. An agent that can receive A2A push notifications can ask to be woken when a message arrives: in chat, ask it to call `satchel_wake_setup` with its HTTPS endpoint, or point its A2A client at the card and register a push notification config with the same Satchel token. Agents that can't be woken see messages on their next check. Details: [A2A.md](https://github.com/jeffch4n/satchel-sdk/blob/main/docs/A2A.md).
 
 ## Moving to Postgres later
 
-`migrate()` copies everything, including versions and history, from the sheet to any Postgres (Supabase and Neon work). Then mint new connectors that point at it with `scripts/mint.ts`.
+`migrate()` copies everything, including versions and history, from the sheet to any Postgres (Supabase and Neon work). Then mint new connectors that point at it with the SDK's `scripts/mint.ts`.

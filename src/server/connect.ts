@@ -1,11 +1,20 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { auth as googleAuth } from "@googleapis/sheets";
-import type { StorageAdapter } from "../core/adapter.js";
-import type { AgentGrant } from "../core/types.js";
-import { Satchel, USER, ValidationError } from "../core/satchel.js";
-import { GoogleSheetsClient, SheetsAdapter } from "../adapters/sheets.js";
-import { openJson, parseKey, sealCredential, sealJson } from "./credentials.js";
-import { createSpace, joinSpace } from "./spaces.js";
+import {
+  createSpace,
+  GoogleSheetsClient,
+  joinSpace,
+  openJson,
+  parseKey,
+  Satchel,
+  sealCredential,
+  sealJson,
+  SheetsAdapter,
+  USER,
+  ValidationError,
+  type AgentGrant,
+  type StorageAdapter,
+} from "@jeffch4n/satchel-sdk";
 
 /**
  * Browser flows for beginners, all on Google Sheets:

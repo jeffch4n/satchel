@@ -1,6 +1,5 @@
 // Vercel serverless function: POST /api/mcp with `Authorization: Bearer sat1_…`.
-import { depsFromEnv, handleMcpRequest } from "../../src/server/handler.js";
-import { lazyHandler } from "../../src/server/lazy.js";
+import { depsFromEnv, handleMcpRequest, lazyHandler } from "@jeffch4n/satchel-sdk";
 
 const handle = lazyHandler(() => depsFromEnv(), handleMcpRequest);
 
