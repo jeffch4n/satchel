@@ -3,11 +3,6 @@
 import { connectDepsFromEnv, handleConnect } from "../../src/server/connect.js";
 import { lazyHandler } from "@jeffch4n/satchel-sdk";
 
-export const GET = lazyHandler(() => {
-  if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
-    throw new Error("Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET");
-  }
-  return connectDepsFromEnv();
-}, handleConnect);
+export const GET = lazyHandler(() => connectDepsFromEnv(), handleConnect);
 
 export const POST = GET;

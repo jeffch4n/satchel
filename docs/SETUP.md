@@ -1,71 +1,81 @@
-# Demo setup
+# Setting up and self-hosting Satchel
 
-This gets Satchel running end to end: your context in a Google Sheet in your own Drive, a serverless MCP endpoint on Vercel, and Grok, Grok Bot and Muse reading and writing the same context. It takes about 15 minutes, all in the browser.
+Satchel is a stateless MCP + A2A bridge. Your context lives in **your own storage** (Google Sheets or Postgres) and the hosted server never keeps a copy.
 
-Nothing you create here goes in the repository. Secrets live only in Vercel's environment variables (and your `.env` if you use the terminal script; it is ignored by git).
+---
 
-## 1. Deploy to Vercel
+## 1. Quick setup (hosted)
 
-1. In [Vercel](https://vercel.com/new), import the private `satchel` repository. Leave the framework as **Other**; `vercel.json` already sets the build.
-2. Under **Environment Variables**, add:
-   - `SATCHEL_SECRET` (mark it **Sensitive**): a random passphrase of at least 32 characters, for example one your password manager generates, or 32 bytes in base64. If it ever leaks, replace it: every connector stops working and you sign in again.
-   - `SATCHEL_URL`: the deployment's production URL, for example `https://satchel-abc.vercel.app`.
-3. Deploy.
+1. In Claude, Cursor, or ChatGPT, add a remote MCP server named **Satchel** with the URL `https://<your host>/api/mcp` and no key.
+2. When the browser opens, choose **Continue with Google**. Satchel creates a spreadsheet in your Google Drive (using the narrow `drive.file` scope — it cannot see any other files in your Drive) and connects that assistant. It shows up on `/api/connect/manage` under the name the app registered with.
+3. For an assistant that asks for a key, or for **Dots** (no MCP yet), open `/api/connect`, pick it, and copy the `sat1_…` key from its card. Pasted keys keep working alongside sign-in.
+4. Use the **Test your first sync** prompt on `/api/connect/manage` to confirm your assistant is connected. The handoff an assistant sees first is a short profile (who you are, timezone, tone, a few preferences, and the active thread), not the whole store. Lookups use `satchel_recall`.
 
-## 2. Create a Google OAuth client
+### Shared spaces
+- Open `/api/connect/space` (or click **Create a shared space** from `/api/connect/manage`) to create a separate store for home, a trip, or a project.
+- Choose **Editor** or **Reader** permissions for invited people, and send them the generated join link.
+- Manage spaces, remove members (with optional Google Drive unsharing), resolve conflicts inline, undo recent writes, or restore a superseded or forgotten record right from `/api/connect/manage`.
 
-1. Open [Google Cloud Console](https://console.cloud.google.com/) and create a project, for example "Satchel".
-2. **APIs & Services → Library:** enable the **Google Sheets API**.
-3. **Google Auth Platform → Branding:** fill in the app name and your email. Under **Audience**, choose **External** and add your own Google account as a test user.
-4. **Data Access:** add the scope `.../auth/drive.file`. Satchel then sees only the files it creates, nothing else in your Drive.
-5. **Clients → Create client:** choose **Web application**. Under **Authorized redirect URIs**, add `<SATCHEL_URL>/api/connect/callback`.
-6. Add the client ID and secret to Vercel as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, then redeploy.
+---
 
-While the app is in Testing mode, Google expires the sign-in after 7 days. That's fine for a demo: sign in again when it lapses. Publishing the app removes the limit.
+## 2. Self-hosting on Vercel
 
-## 3. Sign in
+Deploy this repo to Vercel and set these environment variables:
 
-Open `<SATCHEL_URL>/api/connect` in your browser, pick your assistants and sign in with Google. You land on `/api/connect/manage`, which shows setup steps and keys for each assistant and lets you replace a key or disconnect one later. `?agents=muse,dots` skips the picker.
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `SATCHEL_SECRET` | Yes | 32-byte base64 key or 32+ char passphrase sealing `sat1_` / `spc1_` / `satw1_` tokens |
+| `SATCHEL_SECRET_PREVIOUS` | Optional | Comma-separated previous keys for zero-downtime key rotation |
+| `SATCHEL_URL` | Yes (web connect) | Public base URL, e.g. `https://satchel.yourdomain.com` |
+| `GOOGLE_CLIENT_ID` | Yes (Sheets) | Google Cloud OAuth 2.0 Web Client ID |
+| `GOOGLE_CLIENT_SECRET` | Yes (Sheets) | Google Cloud OAuth 2.0 Web Client Secret |
+| `GOOGLE_API_KEY` | Optional (Join space) | Google Picker API key |
+| `GOOGLE_APP_ID` | Optional (Join space) | Google Cloud project number for Picker |
 
-It creates a **Satchel** spreadsheet in your Drive, grants each agent access, adds a starter thread, and shows a connector for each agent once. Treat each one like a password.
+### Google Cloud OAuth checklist
+1. Enable **Google Sheets API** and **Google Drive API** (plus **Google Picker API** for joining shared spaces).
+2. Under **Google Auth Platform → Branding**, fill in App name, Home page, Privacy Policy (`/docs/#privacy`), and Authorized domains.
+3. Under **Audience**, click **Publish app** (switches from *Testing* to *In production*, which lifts the 7-day refresh token expiry and test-user allowlist). Attach a custom domain verified in Google Search Console to remove the "Unverified app" screen.
+4. Add both of these to **Authorized redirect URIs**:
+   - `<SATCHEL_URL>/api/connect/callback` (the manage-page sign-in)
+   - `<SATCHEL_URL>/api/oauth/callback` (MCP sign-in from Claude, Cursor, and ChatGPT)
 
-Prefer a terminal? From a clone of the [SDK](https://github.com/jeffch4n/satchel-sdk), `npx tsx --env-file=.env scripts/connect-google.ts grok grok-bot muse` does the same, if you also add `http://127.0.0.1:8765/callback` as a redirect URI.
+   No new environment variables. Sign-in reuses `SATCHEL_SECRET`, `SATCHEL_URL`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET`. Until the OAuth callback is listed, pasted `sat1_` keys still work and browser sign-in from an assistant fails at Google.
 
-## 4. Add Satchel to each agent
+---
 
-| Agent | How |
-| --- | --- |
-| Grok | Connectors → New Connector → Custom. Use the **URL** and paste the **Bearer token** when asked for authentication. If it only takes a URL, use the **URL only** line. |
-| Grok Bot | Ask the bot in chat to add an MCP server with the **URL** and the header `Authorization: Bearer <token>`. |
-| Muse | Add a remote MCP server with your usual command, using the **URL** and **Bearer token**. |
-| Dots | No custom MCP yet. Ask another assistant for `satchel_handoff` and paste the text. |
+## 3. Self-hosting with Node or Docker (non-Vercel)
 
-## 5. Try it
+Any runtime that supports Web Standard `Request` / `Response` (Node 20+, Fly.io, Railway, Cloudflare, Docker) can run `handleMcpRequest`, `handleA2ARequest`, and `handleConnect` directly from `src/index.ts`.
 
-1. In Grok: "Check Satchel and add that I'm vegetarian and planning a Japan trip in April with a $250 per night hotel cap."
-2. Open your sheet: the new rows are there, with `grok` as the source.
-3. In Muse: "What do you know about my Japan trip from Satchel?" It should pick up the dates and the budget cap without asking again.
-4. Edit a cell in the sheet by hand, then ask either agent again. Your edit wins.
+Example minimal Dockerfile (Node 22):
 
-## 6. Share a space with someone (optional)
+```dockerfile
+FROM node:22-slim
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY . .
+ENV PORT=3000
+EXPOSE 3000
+CMD ["npx", "tsx", "-e", "import http from 'node:http'; import { depsFromEnv, handleMcpRequest } from './src/index.js'; const deps = depsFromEnv(); http.createServer(async (req, res) => { const url = new URL(req.url ?? '/', 'http://localhost'); const body = req.method === 'POST' ? await new Promise(r => { const c=[]; req.on('data', d=>c.push(d)); req.on('end', ()=>r(Buffer.concat(c))); }) : undefined; const out = await handleMcpRequest(new Request(url, { method: req.method, headers: req.headers, body }), deps); res.writeHead(out.status, Object.fromEntries(out.headers)); res.end(Buffer.from(await out.arrayBuffer())); }).listen(process.env.PORT || 3000);"]
+```
 
-A shared space lets your assistants and another person's assistants leave each other messages and keep shared threads, without touching either person's own Satchel.
+---
 
-1. In Google Cloud Console, **APIs & Services → Library:** enable the **Google Drive API** and the **Google Picker API**.
-2. **APIs & Services → Credentials → Create credentials → API key.** Restrict it to the Google Picker API, and to your `SATCHEL_URL` as the website. Add it to Vercel as `GOOGLE_API_KEY`.
-3. Add your project **number** (on the Cloud Console home page) to Vercel as `GOOGLE_APP_ID`, then redeploy.
-4. Open `<SATCHEL_URL>/api/connect/space`, name the space, and enter the other person's email. Google emails them a link.
-5. They open the link, sign in with Google and pick the shared sheet. If they don't have a Satchel yet, they get one, with connectors for their assistants.
-6. Try it: tell your Muse "Leave Alex a note in Home: can you do pickup Thursday?" Next time Alex talks to their Muse, it brings it up.
+## 4. Migrating from Google Sheets to Postgres (or exporting Markdown)
 
-While your Google app is in Testing mode, add the other person as a test user too.
+From a clone of the [SDK](https://github.com/jeffch4n/satchel-sdk), use `scripts/migrate.ts` to move everything (records, manifest, and full log) with nothing lost:
 
-Postgres users can do the same from the terminal with the SDK's `scripts/space.ts` (create, invite, join, remove, leave).
+```sh
+# Migrate Google Sheets -> Postgres
+GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=... GOOGLE_REFRESH_TOKEN=... \
+  SPREADSHEET_ID=... DATABASE_URL=postgres://user:pass@host/db \
+  npx tsx scripts/migrate.ts sheets-to-postgres
 
-## 7. Wake agents with A2A (optional)
+# Export to portable Markdown + JSONL files
+DATABASE_URL=postgres://user:pass@host/db \
+  npx tsx scripts/migrate.ts export ./satchel-backup
+```
 
-Satchel's A2A Agent Card is at `<SATCHEL_URL>/.well-known/agent-card.json`. An agent that can receive A2A push notifications can ask to be woken when a message arrives: in chat, ask it to call `satchel_wake_setup` with its HTTPS endpoint, or point its A2A client at the card and register a push notification config with the same Satchel token. Agents that can't be woken see messages on their next check. Details: [A2A.md](https://github.com/jeffch4n/satchel-sdk/blob/main/docs/A2A.md).
-
-## Moving to Postgres later
-
-`migrate()` copies everything, including versions and history, from the sheet to any Postgres (Supabase and Neon work). Then mint new connectors that point at it with the SDK's `scripts/mint.ts`.
+On `/api/connect/manage`, **Move to Postgres or Supabase** does the same move in the browser: paste a connection URL and Satchel locks the sheet, copies everything (records, versions, history, grants, messages and read state), replays any write that landed during the copy, and leaves a sealed pointer in the sheet. Existing keys keep working because the server follows that pointer; keys minted after the move go straight to Postgres. Shared spaces move the same way (owner only), and every other member gets their own database login. Postgres spaces can also be created from the terminal with the SDK's `scripts/space.ts`. How the locked move works: [`src/server/move.ts`](https://github.com/jeffch4n/satchel-sdk/blob/main/src/server/move.ts) in the SDK.

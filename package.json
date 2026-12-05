@@ -9,10 +9,13 @@
   "license": "UNLICENSED",
   "dependencies": {
     "@googleapis/sheets": "^18.1.3",
-    "@jeffch4n/satchel-sdk": "github:jeffch4n/satchel-sdk#v0.1.0"
+    "@jeffch4n/satchel-sdk": "github:jeffch4n/satchel-sdk#v0.1.0",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
