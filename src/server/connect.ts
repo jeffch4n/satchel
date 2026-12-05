@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { auth as googleAuth } from "@googleapis/sheets";
 import type { StorageAdapter } from "../core/adapter.js";
+import { captureFacts, isCaptureSuggestion, quoteFromBody, reviewSuggestions, textLooksPrivate } from "../core/capture.js";
 import { AccessDeniedError, Satchel, USER, ValidationError } from "../core/satchel.js";
 import { GoogleSheetsClient, SheetsAdapter } from "../adapters/sheets.js";
 import { handoffText } from "../core/handoff.js";
@@ -736,11 +737,41 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
         .join("")}</div>`
     : `<p class="muted">No recent writes yet.</p>`;
 
+  const suggestions = allRecords
+    .filter(isCaptureSuggestion)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, 30);
+  const suggestionsHtml = suggestions.length
+    ? `<h2>Suggestions to review</h2>
+       <p class="small">An assistant captured these from a conversation. They stay suggestions until you confirm them. Dismissing removes them from your storage.</p>
+       <form method="post" action="/api/connect/manage" class="card">
+         <input type="hidden" name="action" value="review-suggestions">
+         ${suggestions
+           .map((s) => {
+             const quote = quoteFromBody(s.body) ?? "";
+             return `<label class="suggest">
+               <span class="suggest-row"><input type="checkbox" name="ids" value="${esc(s.id)}" checked>
+                 <strong>${esc(s.title)}</strong>
+                 <span class="badge">${esc(s.type)}</span>
+                 ${s.sensitivity === "private" ? `<span class="badge">private</span>` : ""}
+                 <span class="small">${esc(s.source.agent)} · ${esc(relativeTime(s.updatedAt))}</span>
+               </span>
+               ${quote ? `<span class="small">From the conversation: ${esc(quote)}</span>` : ""}
+             </label>`;
+           })
+           .join("")}
+         <div class="actions">
+           <button name="decision" value="confirm">Confirm selected</button>
+           <button name="decision" value="dismiss" class="danger">Dismiss selected</button>
+         </div>
+       </form>`
+    : "";
+
   const threads: ThreadRecord[] = [];
   for (const r of allRecords) {
-    if (r.type === "thread" && threads.length < 4) threads.push(r);
+    if (r.type === "thread" && !isCaptureSuggestion(r) && threads.length < 4) threads.push(r);
   }
-  const prefs = allRecords.filter((r) => r.type === "preference").slice(0, 8);
+  const prefs = allRecords.filter((r) => r.type === "preference" && !isCaptureSuggestion(r)).slice(0, 8);
   const contextHtml =
     threads.length || prefs.length
       ? `<div class="context-grid">
@@ -768,6 +799,7 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
      ${okMsg ? `<div class="callout ok"><p>${esc(okMsg)}</p></div>` : ""}
      ${notice ? `<div class="callout warn"><p>${esc(notice)}</p></div>` : ""}
      ${conflictsHtml}
+     ${suggestionsHtml}
      ${firstSyncHtml}
      <h2>Your assistants</h2>
      ${cards.length ? cards.join("") : `<p class="muted">No assistants connected yet. Add one below.</p>`}
@@ -883,6 +915,16 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
     }
     return back();
   }
+  if (action === "review-suggestions") {
+    const decision = String(form.get("decision") ?? "");
+    if (decision !== "confirm" && decision !== "dismiss") return back();
+    const ids = form.getAll("ids").map((value) => String(value)).filter(Boolean);
+    if (!ids.length) return back({ notice: "Select at least one suggestion." });
+    const result = await reviewSuggestions(satchel, ids, decision);
+    const verb = decision === "confirm" ? "Confirmed" : "Dismissed";
+    const extra = result.skipped.length ? ` ${result.skipped.length} left unchanged.` : "";
+    return back({ ok: `${verb} ${result.done.length} suggestion${result.done.length === 1 ? "" : "s"}.${extra}` });
+  }
   if (action === "undo-event") {
     const recordId = String(form.get("recordId") ?? "");
     const ver = Number(form.get("version") ?? "0");
@@ -923,13 +965,27 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
   if (action === "note") {
     const text = String(form.get("text") ?? "").trim().slice(0, 4000);
     if (!text) return back({ show: agent });
+    try {
+      const captured = await captureFacts(satchel, { text }, { agent });
+      const saved = captured.items.filter((item) => item.status === "suggested").length;
+      const duplicates = captured.items.some((item) => item.status === "duplicate");
+      if (saved > 0 || duplicates) {
+        const ok = saved
+          ? `Saved ${saved} suggestion${saved === 1 ? "" : "s"} from ${name}. Confirm or dismiss them below.`
+          : `${name}'s note is already in Satchel.`;
+        return back({ show: agent, ok });
+      }
+    } catch (err) {
+      if (!(err instanceof AccessDeniedError) && !(err instanceof ValidationError)) throw err;
+    }
     const firstLine = text.split("\n")[0].replace(/^[#*\s-]+/, "").trim();
     const title = (firstLine.length > 80 ? `${firstLine.slice(0, 77)}…` : firstLine) || `Note from ${name}`;
+    const sensitivity = textLooksPrivate(text) ? "private" as const : "normal" as const;
     try {
-      await satchel.write({ type: "memory", kind: "semantic", title, body: text }, { agent });
+      await satchel.write({ type: "memory", kind: "semantic", title, body: text, sensitivity }, { agent });
     } catch (err) {
       if (!(err instanceof AccessDeniedError)) throw err;
-      await satchel.write({ type: "memory", kind: "semantic", title, body: `From ${name}:\n\n${text}` }, { agent: USER });
+      await satchel.write({ type: "memory", kind: "semantic", title, body: `From ${name}:\n\n${text}`, sensitivity }, { agent: USER });
     }
     return back({ show: agent, ok: `Saved ${name}'s note to Satchel. Your other assistants will see it.` });
   }

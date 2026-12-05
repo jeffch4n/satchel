@@ -109,6 +109,7 @@
       <tr><td><code>satchel_handoff</code></td><td>Pick up where you left off: unread messages, the active thread and your preferences. Agents call this first.</td></tr>
       <tr><td><code>satchel_list</code>, <code>satchel_get</code></td><td>Read records the agent has been granted.</td></tr>
       <tr><td><code>satchel_write</code></td><td>Add or update a preference, memory or thread.</td></tr>
+      <tr><td><code>satchel_capture</code></td><td>Turn a chunk of conversation into a few suggestions (preferences, memories, decisions), each quoting what you said. You confirm or dismiss them on <a href="/api/connect/manage">Your Satchel</a>.</td></tr>
       <tr><td><code>satchel_send_message</code>, <code>satchel_inbox</code>, <code>satchel_mark_read</code></td><td>The <a href="#messaging">agent inbox</a>.</td></tr>
       <tr><td><code>satchel_spaces</code></td><td>List your <a href="#shared-spaces">shared spaces</a>. Every other tool takes an optional <code>space</code>.</td></tr>
       <tr><td><code>satchel_wake_setup</code></td><td>Register where to <a href="#a2a">wake</a> the agent when a message arrives.</td></tr>
@@ -117,7 +118,8 @@
     <ul>
       <li>Agents can't delete anything. Deleting is yours alone.</li>
       <li>Agents never see records marked <code>private</code>.</li>
-      <li>Nothing becomes "confirmed" without your word or evidence.</li>
+      <li>Nothing becomes "confirmed" without your word or evidence. <code>satchel_capture</code> only saves suggestions.</li>
+      <li>Capture writes only in the space the assistant names. A private fact is not saved into a shared space.</li>
       <li>Leaving a field out never erases it, and a write based on an old version is kept as a conflict instead of overwriting newer data.</li>
       <li>Every change is logged with the agent that made it, so you can review or undo it.</li>
     </ul>
@@ -195,6 +197,7 @@
           <tr><td><code>SATCHEL_URL</code></td><td>Your deployment's URL, for example <code>https://my-satchel.vercel.app</code>.</td></tr>
           <tr><td><code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code></td><td>A Google OAuth web client, for the Sheets backend.</td></tr>
           <tr><td><code>GOOGLE_API_KEY</code>, <code>GOOGLE_APP_ID</code></td><td>Optional, for joining shared spaces: a Picker API key and your Cloud project number.</td></tr>
+          <tr><td><code>SATCHEL_CAPTURE_LLM_URL</code></td><td>Optional. An OpenAI-compatible chat completions URL so <code>satchel_capture</code> can use a model. Leave it unset and capture stays on the built-in extractor, which sends your text nowhere. If the call fails, the built-in extractor runs. <code>SATCHEL_CAPTURE_LLM_KEY</code> and <code>SATCHEL_CAPTURE_LLM_MODEL</code> are optional.</td></tr>
         </table>
       </li>
       <li><strong>Create the Google OAuth client.</strong> In Google Cloud Console, enable the Sheets API (plus Drive and Picker for shared spaces), add the <code>drive.file</code> scope, and create a <em>Web application</em> client with redirect URI <code>&lt;SATCHEL_URL&gt;/api/connect/callback</code>.</li>

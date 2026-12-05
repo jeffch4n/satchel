@@ -328,4 +328,57 @@ describe("shared spaces in the browser", () => {
     expect(undone.status).toBe(303);
     expect((await satchel.storage.get(created.record.id))?.title).toBe("Aisle seat");
   });
+
+  it("confirms and dismisses captured suggestions in bulk", async () => {
+    const { d, sheet } = deps();
+    const { session } = await connect(d, "?agent=muse");
+    const satchel = new Satchel(new SheetsAdapter(sheet()!));
+    const manage = () => handleConnect(new Request(`${base}/api/connect/manage`, { headers: { cookie: session } }), d).then((res) => res.text());
+
+    const noted = await act(d, session, { action: "note", agent: "muse", text: "Remember that I prefer aisle seats." });
+    expect(noted.status).toBe(303);
+    expect(noted.headers.get("location")).toContain("suggestion");
+    let page = await manage();
+    expect(page).toContain("Suggestions to review");
+    expect(page).toContain("Prefers aisle seats");
+    expect(page).toContain("From the conversation:");
+    const [id] = [...page.matchAll(/name="ids" value="([^"]+)"/g)].map((match) => match[1]);
+    expect(id).toBeTruthy();
+
+    const confirmed = await handleConnect(
+      new Request(`${base}/api/connect/manage`, {
+        method: "POST",
+        headers: { cookie: session, origin: base },
+        body: new URLSearchParams([
+          ["action", "review-suggestions"],
+          ["decision", "confirm"],
+          ["ids", id],
+        ]),
+      }),
+      d,
+    );
+    expect(confirmed.status).toBe(303);
+    expect((await satchel.storage.get(id))?.status).toBe("confirmed");
+    expect(await manage()).not.toContain("Suggestions to review");
+
+    await act(d, session, { action: "note", agent: "muse", text: "I like jazz." });
+    page = await manage();
+    const [jazz] = [...page.matchAll(/name="ids" value="([^"]+)"/g)].map((match) => match[1]);
+    const dismissed = await handleConnect(
+      new Request(`${base}/api/connect/manage`, {
+        method: "POST",
+        headers: { cookie: session, origin: base },
+        body: new URLSearchParams([
+          ["action", "review-suggestions"],
+          ["decision", "dismiss"],
+          ["ids", jazz],
+          ["ids", id],
+        ]),
+      }),
+      d,
+    );
+    expect(dismissed.status).toBe(303);
+    expect(await satchel.storage.get(jazz)).toBeNull();
+    expect((await satchel.storage.get(id))?.status).toBe("confirmed");
+  });
 });

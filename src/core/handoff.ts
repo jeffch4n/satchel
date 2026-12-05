@@ -1,3 +1,4 @@
+import { quoteFromBody } from "./capture.js";
 import type { ContextRecord, MessageRecord, PreferenceRecord, ThreadRecord } from "./types.js";
 
 const STALE_DAYS = 14;
@@ -52,7 +53,8 @@ export function handoffText(
   if (prefs.length) {
     lines.push("", "About me:");
     for (const p of prefs) {
-      let line = `- ${p.title}${p.body ? `: ${p.body}` : ""}`;
+      let line = `- ${p.title}${p.body && !quoteFromBody(p.body) ? `: ${p.body}` : ""}`;
+      if (p.status === "suggested" && quoteFromBody(p.body)) line += " (suggested, not confirmed yet)";
       if (p.observedAt) {
         const days = (now.getTime() - Date.parse(p.observedAt)) / 86_400_000;
         line += days > STALE_DAYS ? ` (as of ${p.observedAt.slice(0, 10)}, may be stale)` : ` (as of ${p.observedAt.slice(0, 10)})`;

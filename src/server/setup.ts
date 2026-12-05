@@ -44,7 +44,8 @@ export function field(label: string, value: string, opts: { secret?: boolean; mu
   }</div>`;
 }
 
-const SAY_CHECK = "Check Satchel at the start of each task, and save anything I'd want my other assistants to know.";
+const SAY_CHECK =
+  "Check Satchel at the start of each task. When I tell you a preference, a decision, or something to remember, call satchel_capture with my words so it isn't lost.";
 
 const keyField = (ctx: GuideContext, what = "Secret key") =>
   field(
@@ -93,7 +94,7 @@ export const GUIDES: AgentGuide[] = [
           ${field("Handoff for Dots", ctx.handoff ?? "No shared context yet.", { multiline: true })}</li>
         <li><strong>Ask Dots for a note at the end.</strong>
           ${field("Say this to Dots", "Before we finish, give me a short \"Satchel note\": anything I decided or told you that my other assistants should know.")}</li>
-        <li><strong>Save that note to Satchel.</strong> Paste it here and Muse and your other assistants will see it.
+        <li><strong>Save that note to Satchel.</strong> Paste it here. Satchel turns clear statements into suggestions you can confirm, and your other assistants will see them.
           <form method="post" action="/api/connect/manage" class="note-form">
             <input type="hidden" name="action" value="note"><input type="hidden" name="agent" value="${esc(ctx.id)}">
             <textarea name="text" rows="4" maxlength="4000" required placeholder="Paste Dots' note"></textarea>
@@ -263,4 +264,8 @@ details.agent .body{padding:0 18px 18px;border-top:1px solid var(--line)}
 .context-card h4{margin:0 0 6px;font-size:14.5px;color:var(--fg)}
 .context-card ul{margin:4px 0 0;padding-left:18px;color:var(--muted)}
 .context-card .next{margin-top:8px;font-size:13px;color:var(--pine);font-weight:600}
+.suggest{display:block;padding:10px 0;border-bottom:1px solid var(--line);cursor:pointer}
+.suggest:last-of-type{border-bottom:0}
+.suggest-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.suggest input{width:auto;margin:0;accent-color:var(--accent)}
 `;

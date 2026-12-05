@@ -94,7 +94,7 @@ describe("A2A Agent Card", () => {
     ]);
     expect(card.capabilities).toMatchObject({ streaming: false, pushNotifications: true });
     expect(card.url).toBe("https://satchel.example/api/a2a");
-    expect(card.skills.map((s) => s.id)).toEqual(["agent-inbox", "wake-up"]);
+    expect(card.skills.map((s) => s.id)).toEqual(["agent-inbox", "capture", "wake-up"]);
     expect(JSON.stringify(card)).not.toMatch(/sat1_[A-Za-z0-9]/);
 
     const res = handleAgentCard(new Request("https://satchel.example/.well-known/agent-card.json"));
@@ -298,6 +298,28 @@ describe("A2A endpoint", () => {
     const sent = await call("grok", "SendMessage", say("for muse only", { metadata: { to: "muse" } }));
     expect((await call("dots", "GetTask", { id: sent.result.task.id })).error?.code).toBe(-32001);
     expect((await call("muse", "GetTask", { id: sent.result.task.id }, { viaUrl: true })).result.id).toBe(sent.result.task.id);
+  });
+
+  it("captures suggested records over satchel/capture and does not confirm them", async () => {
+    const { call, owner } = await setup();
+    expect((await call("grok", "satchel/capture", {})).error?.code).toBe(-32602);
+    const result = await call("grok", "satchel/capture", {
+      text: "Thread: Packing\nDecided: one carry-on\nNext: buy a scale\nI prefer tea.",
+      idempotencyKey: "pack-1",
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.result.suggested).toEqual([
+      expect.objectContaining({ type: "thread", title: "Packing", status: "suggested" }),
+    ]);
+    expect(result.result.suggested[0].quote).toContain("one carry-on");
+    expect(result.result.note).toMatch(/confirmed/i);
+    expect(result.result.skipped.map((item: { title: string }) => item.title)).toContain("Prefers tea");
+    const stored = (await owner.list("user", "thread")).find((record) => record.title === "Packing");
+    expect(stored?.status).toBe("suggested");
+    if (stored?.type === "thread") {
+      expect(stored.decided).toEqual(["one carry-on"]);
+      expect(stored.next).toBe("buy a scale");
+    }
   });
 
   it("rejects requests without a valid credential", async () => {

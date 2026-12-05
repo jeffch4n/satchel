@@ -1,3 +1,4 @@
+import { captureFacts, captureSummary } from "../core/capture.js";
 import { ALL_AGENTS, Satchel, ValidationError, AccessDeniedError } from "../core/satchel.js";
 import type { MessageRecord } from "../core/types.js";
 import { busy, credentialFrom, type HandlerDeps } from "../server/handler.js";
@@ -87,6 +88,8 @@ const METHODS: Record<string, string> = {
   "tasks/pushNotificationConfig/delete": "pushDelete",
   GetExtendedAgentCard: "card",
   "agent/getAuthenticatedExtendedCard": "card",
+  // Satchel extension, same name for 1.0 and 0.3. Not an A2A task.
+  "satchel/capture": "capture",
 };
 
 const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
@@ -181,6 +184,8 @@ async function run(op: string, p: Params, ctx: Ctx): Promise<unknown> {
       throw new RpcError(E.unsupported, "Satchel doesn't stream. Use SendMessage, and register a push notification config to be woken");
     case "card":
       throw new RpcError(E.noExtendedCard, "Satchel has no extended Agent Card");
+    case "capture":
+      return captureOp(p, ctx);
     case "pushSet":
       return pushSet(p, ctx);
     case "pushGet": {
@@ -261,6 +266,17 @@ async function send(p: Params, ctx: Ctx): Promise<unknown> {
     delivery: report ? { ...report, note: describeDelivery(record, report) } : { replayed: true },
   };
   return ctx.v === "0.3" ? task : { task };
+}
+
+/**
+ * satchel/capture: save suggested records from a chunk of text in the user's
+ * private Satchel. Shared spaces are reached through MCP. Nothing is confirmed.
+ */
+async function captureOp(p: Params, ctx: Ctx): Promise<unknown> {
+  const text = str(p.text);
+  if (!text) throw new RpcError(E.invalidParams, "text is required");
+  const result = await captureFacts(ctx.satchel, { text }, { agent: ctx.agent, idempotencyKey: str(p.idempotencyKey) });
+  return captureSummary(result);
 }
 
 /** A task is a message the caller sent or received, plus the replies to it. */
