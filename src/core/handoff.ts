@@ -1,5 +1,5 @@
 import { quoteFromBody } from "./capture.js";
-import type { ContextRecord, MemoryRecord, MessageRecord, PreferenceRecord, ThreadRecord } from "./types.js";
+import { isCurrent, type ContextRecord, type MemoryRecord, type MessageRecord, type PreferenceRecord, type ThreadRecord } from "./types.js";
 
 const STALE_DAYS = 14;
 /** How many memories a handoff includes. Cited ones come first. */
@@ -15,8 +15,9 @@ const STOP = new Set(
  * Compact text another assistant can pick up from: what's settled, the
  * records those decisions rest on, a few related memories, what's open,
  * and one concrete next task. Callers pass only records the reader may
- * see (Satchel.list already drops private ones). Private records are
- * filtered again here, so a citation never surfaces one.
+ * see (Satchel.list already drops private ones and records that were
+ * superseded or forgotten). Those are filtered again here, so a citation
+ * or a memory line never surfaces one.
  *
  * A short notebook alone drifts: the next agent overwrites a good conclusion
  * with a weaker one. The bracketed ids and the memory lines are the way back
@@ -34,7 +35,7 @@ export function handoffText(
 ): string {
   const nameOf = options.nameOf ?? ((s: string) => s);
   const now = options.now ?? new Date();
-  const visible = records.filter((r) => r.sensitivity !== "private");
+  const visible = records.filter((r) => r.sensitivity !== "private" && isCurrent(r));
   const visibleIds = new Set(visible.map((r) => r.id));
   const threads = visible.filter((r): r is ThreadRecord => r.type === "thread");
   const thread = options.threadId

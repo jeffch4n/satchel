@@ -78,7 +78,7 @@ describe("MCP server", () => {
     const client = await connect("grok");
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
-      "satchel_capture", "satchel_conflicts", "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_send_message", "satchel_spaces", "satchel_wake_setup", "satchel_write",
+      "satchel_capture", "satchel_conflicts", "satchel_forget", "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_send_message", "satchel_spaces", "satchel_wake_setup", "satchel_write",
     ]);
   });
 
@@ -211,6 +211,57 @@ describe("MCP server", () => {
     })));
     expect(stale.status).toBe("conflict");
     expect(await owner.conflicts()).toHaveLength(1);
+  });
+
+  it("replaces a fact and forgets one only after a preview", async () => {
+    const { connect, text, owner } = await setup();
+    const client = await connect("grok");
+    const old = JSON.parse(text(await client.callTool({
+      name: "satchel_write",
+      arguments: { type: "thread", title: "Old hotel", body: "Hotel A", next: "Book A" },
+    })));
+    const next = JSON.parse(text(await client.callTool({
+      name: "satchel_write",
+      arguments: {
+        type: "thread",
+        title: "New hotel",
+        body: "Hotel B",
+        next: "Book B",
+        supersedes: [{ id: old.record.id, ifVersion: old.record.version }],
+      },
+    })));
+    expect(next.status).toBe("written");
+    const listed = JSON.parse(text(await client.callTool({ name: "satchel_list", arguments: { type: "thread" } })));
+    expect(listed.map((r: { title: string }) => r.title).sort()).toEqual(["Japan trip", "New hotel"]);
+    const hidden = JSON.parse(text(await client.callTool({ name: "satchel_get", arguments: { id: old.record.id } })));
+    expect(hidden.status).toBe("not-current");
+    expect(hidden.reason).toBe("superseded");
+    const past = JSON.parse(text(await client.callTool({ name: "satchel_get", arguments: { id: old.record.id, history: true } })));
+    expect(past.record.body).toBe("Hotel A");
+    expect(past.history).toBe(true);
+
+    const preview = JSON.parse(text(await client.callTool({ name: "satchel_forget", arguments: { query: "Hotel B" } })));
+    expect(preview.status).toBe("preview");
+    expect(preview.matches.map((m: { id: string }) => m.id)).toEqual([next.record.id]);
+    expect((await owner.list(USER, "thread")).map((r) => r.title)).toContain("New hotel");
+
+    const kept = JSON.parse(text(await client.callTool({ name: "satchel_forget", arguments: { query: "Passport", confirm: true } })));
+    expect(kept.matches).toEqual([]);
+    expect((await owner.list(USER)).map((r) => r.title)).toContain("Passport number");
+
+    const forgotten = JSON.parse(text(await client.callTool({
+      name: "satchel_forget",
+      arguments: { ids: [next.record.id], confirm: true, expected: [{ id: next.record.id, ifVersion: next.record.version }], idempotencyKey: "forget-hotel" },
+    })));
+    expect(forgotten.status).toBe("forgotten");
+    expect((await owner.list(USER, "thread")).map((r) => r.title)).not.toContain("New hotel");
+    expect(await owner.storage.get(next.record.id)).toMatchObject({ forgottenBy: "grok" });
+    const replay = JSON.parse(text(await client.callTool({
+      name: "satchel_forget",
+      arguments: { ids: [next.record.id], confirm: true, idempotencyKey: "forget-hotel" },
+    })));
+    expect(replay.status).toBe("replayed");
+    expect((await owner.storage.get(next.record.id))?.version).toBe(forgotten.matches[0].version);
   });
 
   it("captures suggested records and skips types the agent cannot write", async () => {
