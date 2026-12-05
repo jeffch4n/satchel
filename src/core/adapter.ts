@@ -24,6 +24,16 @@ export interface PutResult {
 }
 
 /**
+ * One version-checked write inside `apply`. The record's `version` is already
+ * the new version. `ifVersion` is what the writer read; 0 means "must not exist".
+ */
+export interface RecordWrite {
+  record: ContextRecord;
+  ifVersion: number;
+  event: LogEvent;
+}
+
+/**
  * The storage contract every backend implements. Adapters are deliberately
  * dumb: merge rules, status rules and conflict logging live in `Satchel`.
  *
@@ -53,6 +63,20 @@ export interface StorageAdapter {
    *   with `replayed: true` and write nothing.
    */
   put(record: ContextRecord, ifVersion: number, event: LogEvent): Promise<PutResult>;
+
+  /**
+   * Apply every write, or none.
+   *
+   * - If the first event's idempotency key was already applied, write nothing
+   *   and return `replayed: true`. The whole batch shares that one outcome,
+   *   because the writes land together.
+   * - If any `ifVersion` does not match, write nothing and throw
+   *   VersionConflictError for that record.
+   *
+   * Used when one change updates several records, such as replacing an old
+   * fact or forgetting a set of them. `put` is the one-record case.
+   */
+  apply(writes: RecordWrite[]): Promise<{ replayed: boolean }>;
 
   /** Delete with the same version and idempotency rules as `put`. */
   remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }>;

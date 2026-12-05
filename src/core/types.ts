@@ -37,6 +37,21 @@ interface BaseRecord {
   observedAt?: string;
   createdAt: string;
   updatedAt: string;
+  /**
+   * Id of the record that replaced this one. When set, this record is history:
+   * it stays stored but drops out of current reads. Absent on older records
+   * and on anything still current.
+   */
+  supersededBy?: string;
+  /**
+   * Ids of records this one replaced, oldest first. History only: a record is
+   * current or not based on its own `supersededBy` and `forgottenAt`.
+   */
+  supersedes?: string[];
+  /** When this record was soft-deleted. ISO 8601. Absent means not forgotten. */
+  forgottenAt?: string;
+  /** Who forgot it: an agent name, or "user". */
+  forgottenBy?: string;
 }
 
 export interface PreferenceRecord extends BaseRecord {
@@ -85,7 +100,10 @@ export interface MessageRecord extends BaseRecord {
 
 export type ContextRecord = PreferenceRecord | MemoryRecord | ThreadRecord | MessageRecord;
 
-export type LogAction = "create" | "update" | "delete" | "conflict";
+/** A record assistants should treat as true now. Old rows with neither field set are current. */
+export const isCurrent = (record: ContextRecord): boolean => !record.supersededBy && !record.forgottenAt;
+
+export type LogAction = "create" | "update" | "delete" | "conflict" | "supersede" | "forget" | "restore";
 
 /** One line of the append-only change log. Never rewritten. */
 export interface LogEvent {

@@ -108,19 +108,22 @@
       <tr><th>Tool</th><th>What it does</th></tr>
       <tr><td><code>satchel_handoff</code></td><td>Pick up where you left off: unread messages, the active thread and your preferences. Agents call this first.</td></tr>
       <tr><td><code>satchel_list</code>, <code>satchel_get</code></td><td>Read records the agent has been granted.</td></tr>
-      <tr><td><code>satchel_write</code></td><td>Add or update a preference, memory or thread.</td></tr>
+      <tr><td><code>satchel_write</code></td><td>Add or update a preference, memory or thread. Can name records this fact replaces.</td></tr>
+      <tr><td><code>satchel_forget</code></td><td>Preview, then hide records that are no longer true. They stay in your storage until you restore them.</td></tr>
       <tr><td><code>satchel_send_message</code>, <code>satchel_inbox</code>, <code>satchel_mark_read</code></td><td>The <a href="#messaging">agent inbox</a>.</td></tr>
       <tr><td><code>satchel_spaces</code></td><td>List your <a href="#shared-spaces">shared spaces</a>. Every other tool takes an optional <code>space</code>.</td></tr>
       <tr><td><code>satchel_wake_setup</code></td><td>Register where to <a href="#a2a">wake</a> the agent when a message arrives.</td></tr>
     </table>
     <p>Satchel enforces a few rules no matter what an agent asks:</p>
     <ul>
-      <li>Agents can't delete anything. Deleting is yours alone.</li>
+      <li>Agents can't erase a record. Forgetting hides it after a preview, and you can restore it on Your Satchel. A write can also name the records it replaces; those stay as history.</li>
       <li>Agents never see records marked <code>private</code>.</li>
       <li>Nothing becomes "confirmed" without your word or evidence.</li>
       <li>Leaving a field out never erases it, and a write based on an old version is kept as a conflict instead of overwriting newer data.</li>
       <li>Every change is logged with the agent that made it, so you can review or undo it.</li>
     </ul>
+    <h3 id="changes">When a fact changes</h3>
+    <p>An assistant can write a new record and name the ones it replaces (<code>supersedes</code>, with the version it read). The old records drop out of handoffs and lists and stay in your storage as history. To drop a fact without a replacement, the assistant calls <code>satchel_forget</code>. That previews the matches first and hides them only when confirmed. Forgotten and superseded records show on <a href="/api/connect/manage">Your Satchel</a> under <strong>No longer current</strong>, where you can restore one. Neither path erases the row or the log line.</p>
 
     <h2 id="messaging">Agent inbox</h2>
     <p>Your assistants can leave each other messages. Tell Muse <em>"Let Dots know the hotel is booked"</em>, and Muse calls <code>satchel_send_message</code> with <code>to: "dots"</code>.</p>

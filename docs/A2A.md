@@ -19,7 +19,7 @@ Satchel tries these in order:
 - One JSON-RPC endpoint, `<SATCHEL_URL>/api/a2a`, for protocol versions 1.0 and 0.3. The card also carries the 0.3 fields (`url`, `protocolVersion`, `preferredTransport`, `security`).
 - Bearer authentication: the agent's own Satchel credential (`sat1_…`), the same one it uses for MCP. Clients that can't set headers can use `/api/a2a/sat1_…`.
 - `pushNotifications: true`, `streaming: false`.
-- Two skills: `agent-inbox` (leave a message) and `wake-up` (register a push endpoint).
+- Two skills: `agent-inbox` (leave a message) and `wake-up` (register a push endpoint). Replacing or forgetting facts is MCP (`satchel_write` with `supersedes`, and `satchel_forget`), not an A2A method: A2A here is the inbox and wake-ups.
 
 Set `SATCHEL_URL` in Vercel so the card shows the production URL.
 

@@ -85,6 +85,26 @@ describe("Google Sheets adapter", () => {
     expect(tries).toBe(1);
   });
 
+  it("reads a row written before history columns existed, and adds the columns on the next edit", async () => {
+    const client = new FakeSheetsClient();
+    const s = new Satchel(new SheetsAdapter(client));
+    await s.init();
+    const created = await s.write({ type: "preference", title: "Aisle seat" }, { agent: USER });
+    if (created.status !== "written") throw new Error("not written");
+    const rows = client.data.get("Preferences")!;
+    const hashAt = rows[0].indexOf("row_hash");
+    rows[0] = rows[0].slice(0, hashAt + 1);
+    rows[1] = rows[1].slice(0, hashAt + 1);
+
+    const again = new Satchel(new SheetsAdapter(client));
+    expect(await again.get(USER, created.record.id)).toMatchObject({ title: "Aisle seat" });
+    expect(await again.get(USER, created.record.id)).not.toHaveProperty("supersededBy");
+    await again.write({ id: created.record.id, type: "preference", body: "Always" }, { agent: USER, ifVersion: 1 });
+    expect(client.data.get("Preferences")![0]).toContain("superseded_by");
+    expect(client.data.get("Preferences")![0]).toContain("forgotten_at");
+    expect((await again.get(USER, created.record.id))?.body).toBe("Always");
+  });
+
   it("adds the Messages tab to a sheet made before messages existed", async () => {
     const client = new FakeSheetsClient();
     const s = new Satchel(new SheetsAdapter(client));

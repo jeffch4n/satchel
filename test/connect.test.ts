@@ -328,4 +328,25 @@ describe("shared spaces in the browser", () => {
     expect(undone.status).toBe(303);
     expect((await satchel.storage.get(created.record.id))?.title).toBe("Aisle seat");
   });
+
+  it("shows superseded and forgotten records and restores one", async () => {
+    const { d, sheet } = deps();
+    const { session } = await connect(d, "?agents=muse");
+    const satchel = new Satchel(new SheetsAdapter(sheet()!));
+    const created = await satchel.write({ type: "preference", title: "Window seat", body: "Always" }, { agent: USER });
+    if (created.status !== "written") throw new Error("expected written");
+    await satchel.forget({ ids: [created.record.id] }, { agent: USER, confirm: true });
+    expect((await satchel.list(USER)).map((r) => r.title)).not.toContain("Window seat");
+
+    const page = await (await handleConnect(new Request(`${base}/api/connect/manage`, { headers: { cookie: session } }), d)).text();
+    expect(page).toContain("No longer current");
+    expect(page).toContain("Window seat");
+    expect(page).toContain("Forgotten");
+    expect(page).toContain("Always");
+
+    const restored = await act(d, session, { action: "restore", recordId: created.record.id, version: "2" });
+    expect(restored.status).toBe(303);
+    expect(await satchel.get(USER, created.record.id)).toMatchObject({ title: "Window seat", body: "Always" });
+    expect(await satchel.list(USER, undefined, { include: "retired" })).toEqual([]);
+  });
 });

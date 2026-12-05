@@ -3,6 +3,7 @@ import {
   StoreNotEmptyError,
   VersionConflictError,
   type PutResult,
+  type RecordWrite,
   type StorageAdapter,
 } from "../core/adapter.js";
 import type { ContextRecord, LogEvent, Manifest, RecordType } from "../core/types.js";
@@ -114,28 +115,44 @@ export class PostgresAdapter implements StorageAdapter {
   }
 
   async put(record: ContextRecord, ifVersion: number, event: LogEvent): Promise<PutResult> {
-    return this.tx(async (c) => {
-      if (await this.seen(c, event.idempotencyKey)) {
-        return { record: (await this.getWith(c, record.id)) ?? record, replayed: true };
-      }
-      const res =
-        ifVersion === 0
-          ? await c.query(
-              `INSERT INTO ${this.s}.records (id, type, version, updated_at, data)
-               VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING`,
-              [record.id, record.type, record.version, record.updatedAt, record],
-            )
-          : await c.query(
-              `UPDATE ${this.s}.records SET version = $3, updated_at = $4, data = $5
-               WHERE id = $1 AND type = $2 AND version = $6`,
-              [record.id, record.type, record.version, record.updatedAt, record, ifVersion],
-            );
-      if (res.rowCount !== 1) {
-        throw new VersionConflictError(record.id, ifVersion, await this.getWith(c, record.id));
-      }
-      await this.insertLog(c, event);
-      return { record, replayed: false };
-    }, event.idempotencyKey, async () => ({ record: (await this.get(record.id)) ?? record, replayed: true }));
+    const { replayed } = await this.apply([{ record, ifVersion, event }]);
+    if (!replayed) return { record, replayed: false };
+    return { record: (await this.get(record.id)) ?? record, replayed: true };
+  }
+
+  async apply(writes: RecordWrite[]): Promise<{ replayed: boolean }> {
+    if (!writes.length) return { replayed: false };
+    const primary = writes[0].event.idempotencyKey;
+    return this.tx(
+      async (c) => {
+        if (await this.seen(c, primary)) return { replayed: true };
+        for (const w of writes) {
+          const current = await this.getWith(c, w.record.id);
+          if ((current?.version ?? 0) !== w.ifVersion || (current && current.type !== w.record.type)) {
+            throw new VersionConflictError(w.record.id, w.ifVersion, current);
+          }
+          const res =
+            w.ifVersion === 0
+              ? await c.query(
+                  `INSERT INTO ${this.s}.records (id, type, version, updated_at, data)
+                   VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING`,
+                  [w.record.id, w.record.type, w.record.version, w.record.updatedAt, w.record],
+                )
+              : await c.query(
+                  `UPDATE ${this.s}.records SET version = $3, updated_at = $4, data = $5
+                   WHERE id = $1 AND type = $2 AND version = $6`,
+                  [w.record.id, w.record.type, w.record.version, w.record.updatedAt, w.record, w.ifVersion],
+                );
+          if (res.rowCount !== 1) {
+            throw new VersionConflictError(w.record.id, w.ifVersion, await this.getWith(c, w.record.id));
+          }
+          await this.insertLog(c, w.event);
+        }
+        return { replayed: false };
+      },
+      primary,
+      async () => ({ replayed: true }),
+    );
   }
 
   async remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {

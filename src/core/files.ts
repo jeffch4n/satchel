@@ -34,7 +34,8 @@ const FOLDERS: Record<RecordType, string> = {
 /** Front-matter keys in the order they are written. `body` is the Markdown below. */
 const KEY_ORDER = [
   "id", "type", "title", "version", "status", "sensitivity", "source",
-  "observedAt", "createdAt", "updatedAt", "kind", "decided", "open", "next", "assignee",
+  "observedAt", "createdAt", "updatedAt", "supersededBy", "supersedes", "forgottenAt", "forgottenBy",
+  "kind", "decided", "open", "next", "assignee",
   "to", "replyTo", "threadId", "expiresAt", "readBy",
 ];
 

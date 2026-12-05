@@ -1,4 +1,4 @@
-import type { ContextRecord, MessageRecord, PreferenceRecord, ThreadRecord } from "./types.js";
+import { isCurrent, type ContextRecord, type MessageRecord, type PreferenceRecord, type ThreadRecord } from "./types.js";
 
 const STALE_DAYS = 14;
 
@@ -20,7 +20,7 @@ export function handoffText(
 ): string {
   const nameOf = options.nameOf ?? ((s: string) => s);
   const now = options.now ?? new Date();
-  const visible = records.filter((r) => r.sensitivity !== "private");
+  const visible = records.filter((r) => r.sensitivity !== "private" && isCurrent(r));
   const threads = visible.filter((r): r is ThreadRecord => r.type === "thread");
   const thread = options.threadId
     ? threads.find((t) => t.id === options.threadId)

@@ -4,6 +4,7 @@ import {
   StoreNotEmptyError,
   VersionConflictError,
   type PutResult,
+  type RecordWrite,
   type StorageAdapter,
 } from "../core/adapter.js";
 import {
@@ -52,12 +53,17 @@ const COMMON = [
   "id", "title", "body", "status", "sensitivity", "version",
   "source_agent", "source_url", "observed_at", "created_at", "updated_at",
 ];
+/**
+ * Appended after `row_hash` so older sheets, whose rows stop at the hash,
+ * still line up. Empty cells mean the record is current.
+ */
+const LIFE = ["superseded_by", "forgotten_at", "forgotten_by", "supersedes"];
 export const HEADERS: Record<keyof typeof TABS, string[]> = {
   manifest: ["key", "value"],
-  preference: [...COMMON, "row_hash"],
-  memory: [...COMMON, "kind", "row_hash"],
-  thread: [...COMMON, "decided", "still_open", "next_step", "assignee", "row_hash"],
-  message: [...COMMON, "to", "reply_to", "thread_id", "expires_at", "read_by", "row_hash"],
+  preference: [...COMMON, "row_hash", ...LIFE],
+  memory: [...COMMON, "kind", "row_hash", ...LIFE],
+  thread: [...COMMON, "decided", "still_open", "next_step", "assignee", "row_hash", ...LIFE],
+  message: [...COMMON, "to", "reply_to", "thread_id", "expires_at", "read_by", "row_hash", ...LIFE],
   log: ["at", "action", "record_id", "record_type", "agent", "version", "idempotency_key", "record_json"],
 };
 
@@ -69,6 +75,10 @@ function rowHash(r: ContextRecord): string {
   if (r.type === "memory") parts.push(r.kind);
   if (r.type === "thread") parts.push(joinLines(r.decided), joinLines(r.open), r.next, r.assignee ?? "");
   if (r.type === "message") parts.push(r.to, r.replyTo ?? "", r.threadId ?? "", r.expiresAt, joinLines(r.readBy));
+  // Only when set, so a row written before these columns existed still matches.
+  if (r.supersededBy || r.forgottenAt || r.forgottenBy || r.supersedes?.length) {
+    parts.push(r.supersededBy ?? "", r.forgottenAt ?? "", r.forgottenBy ?? "", joinLines(r.supersedes ?? []));
+  }
   return createHash("sha256").update(parts.join("\0")).digest("base64url").slice(0, 12);
 }
 
@@ -85,7 +95,22 @@ function recordToRow(r: ContextRecord): string[] {
   if (r.type === "thread") row.push(joinLines(r.decided), joinLines(r.open), r.next, r.assignee ?? "");
   if (r.type === "message") row.push(r.to, r.replyTo ?? "", r.threadId ?? "", r.expiresAt, joinLines(r.readBy));
   row.push(rowHash(r));
+  row.push(r.supersededBy ?? "", r.forgottenAt ?? "", r.forgottenBy ?? "", joinLines(r.supersedes ?? []));
   return row;
+}
+
+/** Read the columns that follow the hash. Missing cells (older rows) mean current. */
+function applyLife(type: RecordType, row: string[], record: ContextRecord): ContextRecord {
+  const i = HASH_COL[type] + 1;
+  const supersededBy = row[i] ?? "";
+  const forgottenAt = row[i + 1] ?? "";
+  const forgottenBy = row[i + 2] ?? "";
+  const supersedes = splitLines(row[i + 3] ?? "");
+  if (supersededBy) record.supersededBy = supersededBy;
+  if (forgottenAt) record.forgottenAt = forgottenAt;
+  if (forgottenBy) record.forgottenBy = forgottenBy;
+  if (supersedes.length) record.supersedes = supersedes;
+  return record;
 }
 
 function rowToRecord(type: RecordType, row: string[]): ContextRecord {
@@ -104,19 +129,20 @@ function rowToRecord(type: RecordType, row: string[]): ContextRecord {
   if (cell(8)) Object.assign(base, { observedAt: cell(8) });
   switch (type) {
     case "preference":
-      return { ...base, type };
+      return applyLife(type, row, { ...base, type });
     case "memory":
-      return { ...base, type, kind: (cell(11) || "semantic") as MemoryKind };
+      return applyLife(type, row, { ...base, type, kind: (cell(11) || "semantic") as MemoryKind });
     case "thread": {
       const t = { ...base, type, decided: splitLines(cell(11)), open: splitLines(cell(12)), next: cell(13) };
-      if (cell(14)) Object.assign(t, { assignee: cell(14) });
-      return t;
+      return applyLife(type, row, cell(14) ? { ...t, assignee: cell(14) } : t);
     }
     case "message": {
       const m = { ...base, type, to: cell(11), expiresAt: cell(14), readBy: splitLines(cell(15)) };
-      if (cell(12)) Object.assign(m, { replyTo: cell(12) });
-      if (cell(13)) Object.assign(m, { threadId: cell(13) });
-      return m;
+      return applyLife(type, row, {
+        ...m,
+        ...(cell(12) ? { replyTo: cell(12) } : {}),
+        ...(cell(13) ? { threadId: cell(13) } : {}),
+      });
     }
   }
 }
@@ -231,28 +257,30 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async put(record: ContextRecord, ifVersion: number, event: LogEvent): Promise<PutResult> {
-    this.begin();
-    await this.load(true, true);
-    if (this.seen(event.idempotencyKey)) {
-      return { record: (await this.find(record.id))?.record ?? record, replayed: true };
-    }
-    const found = await this.find(record.id);
-    if (found?.handEdited) {
-      throw new VersionConflictError(record.id, ifVersion, found.record);
-    }
-    if ((found?.record.version ?? 0) !== ifVersion) {
-      throw new VersionConflictError(record.id, ifVersion, found?.record ?? null);
-    }
-    if (found && found.record.type !== record.type) {
-      throw new VersionConflictError(record.id, ifVersion, found.record);
-    }
-    const tab = TABS[record.type];
-    const row = recordToRow(record);
-    await this.commit([
-      found ? { kind: "update", tab, index: found.index, row } : { kind: "append", tab, rows: [row] },
-      { kind: "append", tab: TABS.log, rows: [eventToRow(event)] },
-    ]);
+    const { replayed } = await this.apply([{ record, ifVersion, event }]);
+    if (replayed) return { record: (await this.find(record.id))?.record ?? record, replayed: true };
     return { record, replayed: false };
+  }
+
+  async apply(writes: RecordWrite[]): Promise<{ replayed: boolean }> {
+    this.begin();
+    if (!writes.length) return { replayed: false };
+    await this.load(true, true);
+    if (this.seen(writes[0].event.idempotencyKey)) return { replayed: true };
+    const changes: RowWrite[] = [];
+    for (const w of writes) {
+      const found = await this.find(w.record.id);
+      if (found?.handEdited) throw new VersionConflictError(w.record.id, w.ifVersion, found.record);
+      if ((found?.record.version ?? 0) !== w.ifVersion || (found && found.record.type !== w.record.type)) {
+        throw new VersionConflictError(w.record.id, w.ifVersion, found?.record ?? null);
+      }
+      const tab = TABS[w.record.type];
+      const row = recordToRow(w.record);
+      changes.push(found ? { kind: "update", tab, index: found.index, row } : { kind: "append", tab, rows: [row] });
+    }
+    changes.push({ kind: "append", tab: TABS.log, rows: writes.map((w) => eventToRow(w.event)) });
+    await this.commit(changes);
+    return { replayed: false };
   }
 
   async remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {
@@ -379,26 +407,50 @@ export class SheetsAdapter implements StorageAdapter {
     if (wanted.includes(TABS.manifest)) this.tabs = found;
   }
 
-  /** Write, then mirror the change into what this adapter has loaded. */
+  /**
+   * Write, then mirror the change into what this adapter has loaded.
+   * A record-tab write also refreshes that tab's header, in the same request,
+   * so a sheet made before the history columns existed grows them on the next edit.
+   */
   private async commit(changes: RowWrite[]): Promise<void> {
+    const all = this.withHeaders(changes);
     if (this.batchQueue) {
-      this.batchQueue.push(...changes);
+      this.batchQueue.push(...all);
     } else {
       try {
-        await this.client.write(changes);
+        await this.client.write(all);
       } catch (err) {
         this.tabs = undefined;
         this.log = undefined;
         throw err;
       }
     }
-    for (const c of changes) {
+    for (const c of all) {
       const rows = c.tab === TABS.log ? this.log : this.tabs?.get(c.tab);
       if (!rows) continue;
       if (c.kind === "append") rows.push(...c.rows.map((r) => [...r]));
-      else if (c.kind === "update") rows[c.index] = [...c.row];
-      else rows.splice(c.index, 1);
+      else if (c.kind === "update") {
+        if (c.index < 0) continue; // header row; the data cache starts under it
+        rows[c.index] = [...c.row];
+      } else rows.splice(c.index, 1);
     }
+  }
+
+  /** Header refresh for each record tab this batch edits, once. Index -1 is the header row. */
+  private withHeaders(changes: RowWrite[]): RowWrite[] {
+    const queued = this.batchQueue ?? [];
+    const seen = new Set(
+      [...queued, ...changes].filter((c) => c.kind === "update" && c.index < 0).map((c) => c.tab),
+    );
+    const headers: RowWrite[] = [];
+    for (const c of changes) {
+      if (c.tab === TABS.log || c.tab === TABS.manifest || seen.has(c.tab)) continue;
+      if (c.kind === "append" || c.kind === "update" || c.kind === "delete") {
+        seen.add(c.tab);
+        headers.push({ kind: "update", tab: c.tab, index: -1, row: [...headersOf(c.tab)] });
+      }
+    }
+    return [...headers, ...changes];
   }
 
   private async find(id: string): Promise<{ record: ContextRecord; index: number; handEdited: boolean } | null> {

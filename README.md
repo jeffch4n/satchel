@@ -22,7 +22,7 @@ User docs and sign-in: https://satchel-orcin.vercel.app (docs at `/docs/`, sourc
 
 - **Writers send the version they read.** A stale write is not applied. Both versions are kept, and `conflicts()` lists them for the user.
 - **Retries are safe.** The same idempotency key is never applied twice.
-- **Leaving a field out never erases it.** Deleting is a separate, explicit call.
+- **Leaving a field out never erases it.** Deleting is a separate, explicit call. Forgetting hides a record (it stays in storage and in the log) after a preview; a write can name the records it replaces, and those become history.
 - **Only a user statement or evidence can confirm.** Setting `status: "confirmed"` needs `confirmedBy`.
 - **Agents see only what they're granted, and never `private` records.**
 - **Everything is logged**, with the agent that wrote it, so any change can be reviewed or undone.
@@ -57,7 +57,7 @@ DATABASE_URL=postgres://postgres:postgres@localhost/satchel_test npm test   # Po
 
 ## Writing your own adapter
 
-Implement `StorageAdapter` and run the conformance suite against it:
+Implement `StorageAdapter` (including `apply`, which updates several records together) and run the conformance suite against it:
 
 ```ts
 import { conformance } from "./test/conformance.js";
@@ -72,7 +72,7 @@ Agents that support remote MCP (Grok, Grok Bot, Muse) connect to one stateless s
 2. The function decrypts it with `SATCHEL_SECRET` (AES-256-GCM). Inside are the agent's name and the user's own storage location and token.
 3. It connects to the user's Sheet or Postgres, applies the user's grants, answers, and disconnects.
 
-Tools: `satchel_handoff` (unread messages, decided, still open, next step, plus preferences), `satchel_list`, `satchel_get`, `satchel_write`, and the agent inbox: `satchel_send_message`, `satchel_inbox`, `satchel_mark_read`, `satchel_wake_setup`. A message is saved in the user's own storage and deleted once everyone it was for has read it. If the recipient registered an A2A endpoint, Satchel wakes it right away; otherwise the recipient sees it on its next check. With shared spaces (`satchel_spaces`, and a `space` argument on every tool), different people's assistants can message each other and share threads; see [docs/SHARED-SPACES.md](docs/SHARED-SPACES.md). Agents can't delete, can't read private records, and can't confirm anything without the user's word or evidence.
+Tools: `satchel_handoff` (unread messages, decided, still open, next step, plus preferences), `satchel_list`, `satchel_get`, `satchel_write`, `satchel_forget`, and the agent inbox: `satchel_send_message`, `satchel_inbox`, `satchel_mark_read`, `satchel_wake_setup`. A write can pass `supersedes` so older records drop out of current reads and stay as history. `satchel_forget` previews by default and, only when `confirm` is true, soft-deletes by id or by a title/body match; the audit log records it and the user can restore it. A message is saved in the user's own storage and deleted once everyone it was for has read it. If the recipient registered an A2A endpoint, Satchel wakes it right away; otherwise the recipient sees it on its next check. With shared spaces (`satchel_spaces`, and a `space` argument on every tool), different people's assistants can message each other and share threads; see [docs/SHARED-SPACES.md](docs/SHARED-SPACES.md). Agents can't hard-delete, can't read private records, and can't confirm anything without the user's word or evidence.
 
 ## A2A
 
