@@ -48,7 +48,12 @@ export interface MemoryRecord extends BaseRecord {
   kind: MemoryKind;
 }
 
-/** An active goal, in three parts. Generalizes the Relay trip card. */
+/**
+ * An active goal, in three parts. Generalizes the Relay trip card.
+ * `citations` points from a decided item back to the records it rests on,
+ * so the next agent can open the evidence instead of overwriting the conclusion.
+ * Absent on threads written before citations existed.
+ */
 export interface ThreadRecord extends BaseRecord {
   type: "thread";
   decided: string[];
@@ -56,6 +61,8 @@ export interface ThreadRecord extends BaseRecord {
   next: string;
   /** In a shared space: the memberId who owns the next step. */
   assignee?: string;
+  /** Record ids keyed by the exact decided text. Omitted when nothing is cited. */
+  citations?: Record<string, string[]>;
 }
 
 /**

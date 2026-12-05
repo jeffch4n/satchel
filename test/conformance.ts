@@ -9,6 +9,7 @@ import {
   ValidationError,
   type MessageRecord,
   type StorageAdapter,
+  type ThreadRecord,
 } from "../src/index.js";
 
 /**
@@ -38,6 +39,118 @@ export function conformance(name: string, make: () => Promise<StorageAdapter>): 
       expect(await s.list(USER)).toHaveLength(3);
       const [thread] = await s.list(USER, "thread");
       expect(thread).toMatchObject({ decided: ["Dates: Apr 3 to 12", "Max $250/night"], open: ["Hotel A or B"], next: "Compare the two hotels" });
+    });
+
+    it("keeps citations on a decision, and reads threads saved before citations existed", async () => {
+      const s = await fresh();
+      const mem = await s.write({ type: "memory", kind: "episodic", title: "Kyoto ryokan", body: "Gion, 2019" }, { agent: USER });
+      const pref = await s.write({ type: "preference", title: "Budget", body: "$250" }, { agent: USER });
+      if (mem.status !== "written" || pref.status !== "written") throw new Error("not written");
+      const created = await s.write(
+        {
+          type: "thread",
+          title: "Japan trip",
+          decided: ["Stay in a ryokan"],
+          cite: [{ item: "Stay in a ryokan", sources: [mem.record.id, pref.record.id] }],
+          next: "Book",
+        },
+        { agent: USER },
+      );
+      if (created.status !== "written") throw new Error("not written");
+      const id = created.record.id;
+      expect(await s.get(USER, id)).toMatchObject({
+        decided: ["Stay in a ryokan"],
+        citations: { "Stay in a ryokan": [mem.record.id, pref.record.id] },
+      });
+
+      // A later edit that doesn't mention the decision keeps the citations.
+      const kept = await s.write({ id, type: "thread", open: ["Which ryokan"] }, { agent: USER, ifVersion: 1 });
+      expect(kept.status).toBe("written");
+      expect(await s.get(USER, id)).toMatchObject({
+        decided: ["Stay in a ryokan"],
+        open: ["Which ryokan"],
+        citations: { "Stay in a ryokan": [mem.record.id, pref.record.id] },
+      });
+
+      // Replacing the decided list drops citations for items that are gone.
+      const dropped = await s.write({ id, type: "thread", decided: ["Fly direct"] }, { agent: USER, ifVersion: 2 });
+      expect(dropped.status).toBe("written");
+      const cleared = await s.get(USER, id);
+      expect(cleared).toMatchObject({ decided: ["Fly direct"] });
+      expect((cleared as ThreadRecord).citations).toBeUndefined();
+
+      // The same write can add the item and attach its sources.
+      const again = await s.write(
+        { id, type: "thread", addDecided: [{ text: "Stay in a ryokan", sources: [mem.record.id] }] },
+        { agent: USER, ifVersion: 3 },
+      );
+      expect(again.status).toBe("written");
+      expect(await s.get(USER, id)).toMatchObject({ citations: { "Stay in a ryokan": [mem.record.id] } });
+
+      await expect(
+        s.write({ id, type: "thread", cite: [{ item: "Stay in a ryokan", sources: ["no-such-record"] }] }, { agent: USER, ifVersion: 4 }),
+      ).rejects.toBeInstanceOf(ValidationError);
+      await expect(
+        s.write({ type: "thread", title: "Other", cite: [{ item: "Nope", sources: [mem.record.id] }] }, { agent: USER }),
+      ).rejects.toBeInstanceOf(ValidationError);
+
+      const secret = await s.write({ type: "memory", title: "Passport", sensitivity: "private" }, { agent: USER });
+      if (secret.status !== "written") throw new Error("not written");
+      await expect(
+        s.write({ id, type: "thread", cite: [{ item: "Stay in a ryokan", sources: [secret.record.id] }] }, { agent: USER, ifVersion: 4 }),
+      ).rejects.toBeInstanceOf(ValidationError);
+      await s.grant({ agent: "grok", read: ["thread"], write: ["thread"] });
+      await expect(
+        s.write({ id, type: "thread", cite: [{ item: "Stay in a ryokan", sources: [mem.record.id] }] }, { agent: "grok", ifVersion: 4 }),
+      ).rejects.toBeInstanceOf(ValidationError);
+      await s.grant({ agent: "muse", read: ["message"], write: ["message"] });
+      const note = await s.sendMessage({ to: "muse", body: "See you there" }, { agent: USER });
+      await expect(
+        s.write({ id, type: "thread", cite: [{ item: "Stay in a ryokan", sources: [note.record.id] }] }, { agent: USER, ifVersion: 4 }),
+      ).rejects.toBeInstanceOf(ValidationError);
+
+      // What was stored still round-trips through the file export.
+      const files = await exportFiles(s.storage);
+      const target = await make();
+      await importFiles(target, files);
+      expect(await target.get(id)).toEqual(await s.storage.get(id));
+
+      // An empty source list clears the citation and leaves the decision.
+      const wiped = await s.write(
+        { id, type: "thread", cite: [{ item: "Stay in a ryokan", sources: [] }] },
+        { agent: USER, ifVersion: 4 },
+      );
+      expect(wiped.status).toBe("written");
+      const bare = await s.get(USER, id);
+      expect(bare).toMatchObject({ decided: expect.arrayContaining(["Stay in a ryokan"]) });
+      expect(bare?.type === "thread" && bare.citations).toBeUndefined();
+
+      // A thread saved before citations existed has the old shape and still updates.
+      const store = await make();
+      await store.init();
+      const old: ThreadRecord = {
+        id: "old-thread",
+        type: "thread",
+        title: "Japan",
+        body: "",
+        version: 1,
+        status: "suggested",
+        sensitivity: "normal",
+        source: { agent: "user" },
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        decided: ["Apr 3 to 12"],
+        open: ["Hotel"],
+        next: "Book",
+      };
+      await store.importAll([old], []);
+      expect(await store.get(old.id)).toEqual(old);
+      const moved = new Satchel(store);
+      const updated = await moved.write({ id: old.id, type: "thread", open: ["Hotel", "Train"] }, { agent: USER, ifVersion: 1 });
+      expect(updated.status).toBe("written");
+      const loaded = await store.get(old.id);
+      expect(loaded).toMatchObject({ decided: ["Apr 3 to 12"], open: ["Hotel", "Train"] });
+      expect(loaded?.type === "thread" && loaded.citations).toBeUndefined();
     });
 
     it("keeps fields a writer leaves out", async () => {

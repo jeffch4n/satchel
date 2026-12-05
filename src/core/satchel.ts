@@ -15,6 +15,7 @@ import {
   type SpaceLink,
   type Source,
   type Status,
+  type ThreadRecord,
 } from "./types.js";
 
 /** Ids sort in creation order, even for records made in the same millisecond. */
@@ -42,6 +43,10 @@ export const ROLE_GRANTS: Record<MemberRole, { read: RecordType[]; write: Record
 export const memberOf = (agent: string): string | undefined =>
   agent.includes("/") ? agent.slice(0, agent.indexOf("/")) : undefined;
 
+/** How many records one decided item may cite. */
+export const MAX_CITATIONS = 8;
+const SOURCE_ID = /^[A-Za-z0-9_-]{1,80}$/;
+
 export const MESSAGE_DEFAULT_DAYS = 30;
 export const MESSAGE_MAX_DAYS = 90;
 /** Expired messages stay this long (hidden) before Satchel removes them. */
@@ -60,6 +65,9 @@ export interface MessageInput {
   expiresInDays?: number;
 }
 
+/** A decided line, or the same line with the records it rests on. */
+export type DecidedInput = string | { text: string; sources?: string[] };
+
 /** Fields a writer may set. Omitted fields keep their stored value. */
 export interface RecordInput {
   id?: string;
@@ -71,14 +79,25 @@ export interface RecordInput {
   sourceUrl?: string;
   observedAt?: string;
   kind?: MemoryKind;
-  decided?: string[];
+  decided?: DecidedInput[];
   open?: string[];
   /** Threads only: append items to decided without replacing the whole list. */
-  addDecided?: string[];
+  addDecided?: DecidedInput[];
   /** Threads only: append items to open without replacing the whole list. */
   addOpen?: string[];
   /** Threads only: remove matching items from open. */
   removeOpen?: string[];
+  /**
+   * Threads only: set the records a decided item rests on. `item` is the
+   * exact decided text, including one added in this same write. An empty
+   * `sources` list clears the citation.
+   */
+  cite?: { item: string; sources: string[] }[];
+  /**
+   * Threads only: replace the whole citation map. Used when restoring a
+   * stored thread. Omit this to keep citations for decided items that remain.
+   */
+  citations?: Record<string, string[]>;
   next?: string;
   /** Threads in a shared space: a memberId or member name who owns the next step. */
   assignee?: string;
@@ -174,13 +193,9 @@ export class Satchel {
     const records = await this.storage.list(type);
     if (agent === USER) return records;
     const grant = await this.grantFor(agent);
-    const at = this.clock();
-    return records.filter(
-      (r) =>
-        grant?.read.includes(r.type) &&
-        r.sensitivity !== "private" &&
-        (r.type !== "message" || (canSee(r, agent) && !expired(r, at))),
-    );
+    if (!grant) return [];
+    const visible = this.visibleRecords(agent, records, grant);
+    return this.redactCitations(agent, visible, grant, type);
   }
 
   async get(agent: string, id: string): Promise<ContextRecord | null> {
@@ -189,7 +204,9 @@ export class Satchel {
     const grant = await this.grantFor(agent);
     if (!grant?.read.includes(record.type) || record.sensitivity === "private") return null;
     if (record.type === "message" && !canSee(record, agent)) return null;
-    return record;
+    if (record.type !== "thread" || !record.citations) return record;
+    const ids = new Set(this.visibleRecords(agent, await this.storage.list(), grant).map((r) => r.id));
+    return redactRecord(record, ids);
   }
 
   /**
@@ -241,6 +258,11 @@ export class Satchel {
         "Only a user statement or evidence can confirm a record; pass confirmedBy",
       );
     }
+    if (attachesSources(input) && input.type !== "thread") {
+      throw new ValidationError("Citations belong on a thread's decided items");
+    }
+    const attached = attachedSourceIds(input);
+    if (attached.length) await this.assertCiteable(opts.agent, attached);
 
     const proposed = this.merge(existing, input, opts.agent);
     const ifVersion = existing ? opts.ifVersion! : (opts.ifVersion ?? 0);
@@ -677,11 +699,45 @@ export class Satchel {
       }
       case "thread": {
         const prev = existing?.type === "thread" ? existing : undefined;
-        let decided = [...pick(input.decided, prev?.decided ?? [])];
-        for (const item of input.addDecided ?? []) {
-          const t = item.trim();
-          if (t && !decided.includes(t)) decided.push(t);
+        // Sources named on this write replace that item's citations. Items
+        // left as plain text keep whatever they already cited.
+        const specified = new Map<string, string[]>();
+        const takeSources = (text: string, sources: string[] | undefined) => {
+          if (sources === undefined) return;
+          specified.set(text, normalizeSources(sources) ?? []);
+        };
+
+        let decided: string[];
+        if (input.decided !== undefined) {
+          decided = [];
+          for (const item of input.decided) {
+            if (typeof item === "string") {
+              decided.push(item);
+              continue;
+            }
+            const text = item.text.trim();
+            if (!text) continue;
+            if (!decided.includes(text)) decided.push(text);
+            takeSources(text, item.sources);
+          }
+        } else {
+          decided = [...(prev?.decided ?? [])];
         }
+        for (const item of input.addDecided ?? []) {
+          const text = (typeof item === "string" ? item : item.text).trim();
+          if (!text) continue;
+          if (!decided.includes(text)) decided.push(text);
+          if (typeof item !== "string") takeSources(text, item.sources);
+        }
+        for (const c of input.cite ?? []) {
+          const text = c.item.trim();
+          if (!text) continue;
+          if (!decided.includes(text)) {
+            throw new ValidationError(`"${text}" isn't decided yet. Add it with decided or addDecided in the same write.`);
+          }
+          takeSources(text, c.sources ?? []);
+        }
+
         let open = [...pick(input.open, prev?.open ?? [])];
         if (input.removeOpen?.length) {
           const drop = new Set(input.removeOpen.map((s) => s.trim().toLowerCase()));
@@ -691,7 +747,13 @@ export class Satchel {
           const t = item.trim();
           if (t && !open.includes(t)) open.push(t);
         }
-        const thread: ContextRecord = {
+        const citations: Record<string, string[]> = {};
+        const priorCitations = input.citations !== undefined ? input.citations : (prev?.citations ?? {});
+        for (const text of decided) {
+          const sources = specified.has(text) ? specified.get(text)! : storedIds(priorCitations[text]);
+          if (sources?.length) citations[text] = sources;
+        }
+        const thread: ThreadRecord = {
           ...base,
           type: "thread",
           decided,
@@ -700,10 +762,60 @@ export class Satchel {
         };
         const assignee = pick(input.assignee, prev?.assignee);
         if (assignee) thread.assignee = assignee;
+        if (Object.keys(citations).length) thread.citations = citations;
         return thread;
       }
       case "message":
         throw new ValidationError("Messages are sent with sendMessage");
+    }
+  }
+
+  /**
+   * Drop citation ids this agent cannot open. Stored citations stay as they
+   * are; a memory made private later disappears from the agent's view of the
+   * thread without a rewrite, and never appears in a shared space.
+   */
+  private async redactCitations(
+    agent: string,
+    visible: ContextRecord[],
+    grant: AgentGrant,
+    type: RecordType | undefined,
+  ): Promise<ContextRecord[]> {
+    const needs = visible.some((r) => r.type === "thread" && r.citations && Object.keys(r.citations).length > 0);
+    if (!needs) return visible;
+    const pool = type ? this.visibleRecords(agent, await this.storage.list(), grant) : visible;
+    const ids = new Set(pool.map((r) => r.id));
+    return visible.map((r) => redactRecord(r, ids));
+  }
+
+  private visibleRecords(agent: string, records: ContextRecord[], grant: AgentGrant): ContextRecord[] {
+    const at = this.clock();
+    return records.filter(
+      (r) =>
+        grant.read.includes(r.type) &&
+        r.sensitivity !== "private" &&
+        (r.type !== "message" || (canSee(r, agent) && !expired(r, at))),
+    );
+  }
+
+  /** A citation has to point at a durable record in this same store that the writer can read. */
+  private async assertCiteable(agent: string, ids: string[]): Promise<void> {
+    const grant = agent === USER ? undefined : await this.grantFor(agent);
+    for (const id of ids) {
+      const record = await this.storage.get(id);
+      if (agent !== USER) {
+        if (!record || record.sensitivity === "private" || record.type === "message" || !grant?.read.includes(record.type)) {
+          throw new ValidationError(`No record ${id} that you can cite. Cite a memory, preference, or thread you can read.`);
+        }
+        continue;
+      }
+      if (!record) throw new ValidationError(`No record ${id} to cite`);
+      if (record.sensitivity === "private") {
+        throw new ValidationError("Private records can't be cited, because the citation would point other agents at them");
+      }
+      if (record.type === "message") {
+        throw new ValidationError("Messages can't be cited; cite a memory, preference, or thread");
+      }
     }
   }
 
@@ -783,3 +895,61 @@ export function readByAll(m: MessageRecord, manifest: Manifest | null): boolean 
 const canSee = (m: MessageRecord, agent: string) => addressedTo(m, agent) || m.source.agent === agent;
 
 const expired = (m: MessageRecord, at: string) => m.expiresAt <= at;
+
+const attachesSources = (input: RecordInput) =>
+  input.cite !== undefined ||
+  input.citations !== undefined ||
+  (input.decided ?? []).some((item) => typeof item !== "string") ||
+  (input.addDecided ?? []).some((item) => typeof item !== "string");
+
+/** Ids the writer is attaching now. Citations already stored are not rechecked. */
+function attachedSourceIds(input: RecordInput): string[] {
+  const ids: string[] = [];
+  const take = (sources: string[] | undefined) => {
+    if (sources === undefined) return;
+    ids.push(...(normalizeSources(sources) ?? []));
+  };
+  for (const item of input.decided ?? []) if (typeof item !== "string") take(item.sources);
+  for (const item of input.addDecided ?? []) if (typeof item !== "string") take(item.sources);
+  for (const c of input.cite ?? []) take(c.sources);
+  return [...new Set(ids)];
+}
+
+function normalizeSources(sources: string[]): string[] {
+  const out: string[] = [];
+  for (const raw of sources) {
+    if (typeof raw !== "string") throw new ValidationError("Source ids are record ids");
+    const id = raw.trim();
+    if (!id) continue;
+    if (!SOURCE_ID.test(id)) throw new ValidationError(`"${id.slice(0, 80)}" is not a record id`);
+    if (!out.includes(id)) out.push(id);
+  }
+  if (out.length > MAX_CITATIONS) throw new ValidationError(`Cite at most ${MAX_CITATIONS} records on one decision`);
+  return out;
+}
+
+/** Ids already stored on a thread. Junk left by a hand edit is dropped, not thrown. */
+function storedIds(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out = value.filter((id): id is string => typeof id === "string" && SOURCE_ID.test(id));
+  return out.length ? [...new Set(out)] : undefined;
+}
+
+/** Hide citation ids the reader cannot open. The stored thread is left unchanged. */
+function redactRecord(record: ContextRecord, visibleIds: Set<string>): ContextRecord {
+  if (record.type !== "thread" || !record.citations) return record;
+  const citations: Record<string, string[]> = {};
+  let changed = false;
+  for (const [item, sources] of Object.entries(record.citations)) {
+    const keep = sources.filter((id) => visibleIds.has(id));
+    if (keep.length !== sources.length) changed = true;
+    if (keep.length) citations[item] = keep;
+  }
+  if (Object.keys(citations).length !== Object.keys(record.citations).length) changed = true;
+  if (!changed) return record;
+  if (!Object.keys(citations).length) {
+    const { citations: _drop, ...rest } = record;
+    return rest;
+  }
+  return { ...record, citations };
+}
