@@ -24,7 +24,7 @@
     <nav>
       <a href="/docs/" aria-current="page">Docs</a>
       <a class="hide-sm" href="/docs/#privacy">Privacy</a>
-      <a href="https://github.com/jeffch4n/satchel">GitHub</a>
+      <a href="https://github.com/jeffch4n/satchel-sdk">GitHub</a>
     </nav>
   </div>
 </header>
@@ -165,7 +165,7 @@
     <h3>Use it</h3>
     <p>Tell your Muse: <em>"Leave Alex a note in Home: can you do pickup Thursday?"</em> Next time Alex talks to their assistant, it brings it up. Assistants only write to a space when you ask them to share, tell, remind or plan with someone in it.</p>
     <p>Spaces you join appear for your assistants automatically, with no new connector. Agents connected before shared spaces existed need to reconnect once (sign in again and paste the new token).</p>
-    <p>On Postgres, create and join spaces from the terminal with <code>scripts/space.ts</code>; see <a href="#self-hosting">self-hosting</a>.</p>
+    <p>On Postgres, create and join spaces from the terminal with the <a href="https://github.com/jeffch4n/satchel-sdk">SDK</a>'s <code>scripts/space.ts</code>; see <a href="#self-hosting">self-hosting</a>.</p>
 
     <h2 id="a2a">A2A and wake-ups</h2>
     <p>Satchel speaks <a href="https://a2a-protocol.org">A2A</a>, the Agent2Agent protocol (versions 1.0 and 0.3). That means a message can <strong>wake</strong> the agent it's for right away, instead of waiting until you next talk to it.</p>
@@ -182,7 +182,7 @@
       <tr><td>JSON-RPC endpoint</td><td><code>/api/a2a</code>, with <code>Authorization: Bearer sat1_…</code>, or <code>/api/a2a/sat1_…</code></td></tr>
       <tr><td>Methods</td><td><code>SendMessage</code>, <code>GetTask</code>, <code>ListTasks</code>, and push notification config methods. No streaming.</td></tr>
     </table>
-    <p>Each A2A task is a Satchel message. Set the recipient with <code>metadata.satchel.to</code>. The full details, including task states and delivery guarantees, are in <a href="https://github.com/jeffch4n/satchel/blob/main/docs/A2A.md">docs/A2A.md</a>.</p>
+    <p>Each A2A task is a Satchel message. Set the recipient with <code>metadata.satchel.to</code>. The full details, including task states and delivery guarantees, are in <a href="https://github.com/jeffch4n/satchel-sdk/blob/main/docs/A2A.md">docs/A2A.md</a>.</p>
 
     <h2 id="privacy">Privacy: you own your data</h2>
     <ul>
@@ -193,7 +193,7 @@
       <li><strong>Per-agent grants.</strong> Each assistant reads and writes only the record types you grant, and never anything marked private. Grants are in the manifest in your sheet, where you can change them.</li>
       <li><strong>Shared spaces are separate.</strong> A space is its own sheet. Your private Satchel is never shared by joining one.</li>
       <li><strong>Leave any time.</strong> Remove Satchel's access in your <a href="https://myaccount.google.com/connections">Google account settings</a> and every token stops working. Your sheet stays yours; delete it to delete everything. Or export it and take it elsewhere.</li>
-      <li><strong>Open source.</strong> The whole server is <a href="https://github.com/jeffch4n/satchel">on GitHub</a>, so you can check what it does or run your own.</li>
+      <li><strong>Open source.</strong> The server engine is <a href="https://github.com/jeffch4n/satchel-sdk">open source on GitHub</a>, so you can check what it does or run your own.</li>
     </ul>
 
     <h2 id="postgres">Moving to Postgres</h2>
@@ -209,27 +209,26 @@
     <p>You can always export to plain files (Markdown and JSONL), from either backend.</p>
 
     <h2 id="self-hosting">Self-hosting</h2>
-    <p>Prefer not to rely on the hosted server? Run your own. It's one serverless deployment on Vercel, and it still stores nothing itself.</p>
+    <p>Prefer not to rely on the hosted server? Run your own from the open-source <a href="https://github.com/jeffch4n/satchel-sdk">Satchel SDK</a>. It's one serverless deployment on Vercel, and it still stores nothing itself.</p>
     <ol>
-      <li><strong>Deploy.</strong> In <a href="https://vercel.com/new">Vercel</a>, import a fork of <a href="https://github.com/jeffch4n/satchel">jeffch4n/satchel</a>. Leave the framework as <em>Other</em>; <code>vercel.json</code> sets the build.</li>
+      <li><strong>Deploy.</strong> Copy the SDK's <a href="https://github.com/jeffch4n/satchel-sdk/tree/main/examples/vercel"><code>examples/vercel</code></a> folder into a repository of your own and import it in <a href="https://vercel.com/new">Vercel</a>. Leave the framework as <em>Other</em>; <code>vercel.json</code> sets the build.</li>
       <li><strong>Set environment variables</strong> (never commit them):
         <table>
           <tr><th>Variable</th><th>What</th></tr>
           <tr><td><code>SATCHEL_SECRET</code></td><td>32 random bytes in base64, or a passphrase of 32+ characters. Encrypts every token. Changing it disconnects all agents.</td></tr>
           <tr><td><code>SATCHEL_URL</code></td><td>Your deployment's URL, for example <code>https://my-satchel.vercel.app</code>.</td></tr>
-          <tr><td><code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code></td><td>A Google OAuth web client, for the Sheets backend.</td></tr>
-          <tr><td><code>GOOGLE_API_KEY</code>, <code>GOOGLE_APP_ID</code></td><td>Optional, for joining shared spaces: a Picker API key and your Cloud project number.</td></tr>
+          <tr><td><code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code></td><td>A Google OAuth client, only for the Sheets backend.</td></tr>
           <tr><td><code>SATCHEL_CAPTURE_LLM_URL</code></td><td>Optional. An OpenAI-compatible chat completions URL so <code>satchel_capture</code> can use a model. Leave it unset and capture stays on the built-in extractor, which sends your text nowhere. If the call fails, the built-in extractor runs. <code>SATCHEL_CAPTURE_LLM_KEY</code> and <code>SATCHEL_CAPTURE_LLM_MODEL</code> are optional.</td></tr>
         </table>
       </li>
-      <li><strong>Create the Google OAuth client.</strong> In Google Cloud Console, enable the Sheets API (plus Drive and Picker for shared spaces), add the <code>drive.file</code> scope, and create a <em>Web application</em> client with both redirect URIs: <code>&lt;SATCHEL_URL&gt;/api/connect/callback</code> and <code>&lt;SATCHEL_URL&gt;/api/oauth/callback</code>. The second one is what Claude, Cursor, and ChatGPT use when you sign in from the MCP URL. No extra environment variables.</li>
-      <li><strong>Connect an assistant</strong> by adding <code>&lt;SATCHEL_URL&gt;/api/mcp</code> and signing in, as in the quick start. <code>&lt;SATCHEL_URL&gt;/api/connect</code> is still there for a pasted key.</li>
+      <li><strong>Connect your storage.</strong> For a Google Sheet, create an OAuth client with the <code>drive.file</code> scope and run the SDK's <code>scripts/connect-google.ts</code>, which creates the sheet and prints a key per assistant. For Postgres, see below.</li>
+      <li><strong>Connect your assistants</strong> with your server's <code>/api/mcp</code> and the key as a Bearer token. Signing in from the MCP URL alone and the browser setup pages are part of the hosted service.</li>
     </ol>
     <h3>Postgres only</h3>
-    <p>You can skip Google entirely. Mint a connector for each agent from the terminal, with your server's <code>SATCHEL_SECRET</code>:</p>
+    <p>You can skip Google entirely. From a clone of the SDK, mint a key for each agent with your server's <code>SATCHEL_SECRET</code>:</p>
     <pre>SATCHEL_SECRET=… npx tsx scripts/mint.ts muse postgres "postgres://user:pass@host/db"
 SATCHEL_SECRET=… npx tsx scripts/mint.ts dots postgres "postgres://user:pass@host/db"</pre>
-    <p>Each prints a <code>sat1_…</code> token to use with your server's <code>/api/mcp</code>. Shared spaces on Postgres use <code>scripts/space.ts</code> (create, invite, join, remove, leave). The step-by-step guide is <a href="https://github.com/jeffch4n/satchel/blob/main/docs/SETUP.md">docs/SETUP.md</a>.</p>
+    <p>Each prints a <code>sat1_…</code> token to use with your server's <code>/api/mcp</code>. Shared spaces on a self-hosted server use <code>scripts/space.ts</code> (create, invite, join, remove, leave), and <code>scripts/migrate.ts</code> moves a sheet to Postgres. The step-by-step guide is <a href="https://github.com/jeffch4n/satchel-sdk/blob/main/docs/SELF-HOSTING.md">docs/SELF-HOSTING.md</a>.</p>
     <div class="callout"><p>Connection strings and tokens are secrets. Keep them in your password manager or Vercel's environment variables, never in a repository.</p></div>
 
     <h2 id="endpoints">Endpoints</h2>
@@ -264,7 +263,7 @@ SATCHEL_SECRET=… npx tsx scripts/mint.ts dots postgres "postgres://user:pass@h
   <div class="wrap">
     <span>Satchel</span>
     <a href="/">Home</a>
-    <a href="https://github.com/jeffch4n/satchel">GitHub</a>
+    <a href="https://github.com/jeffch4n/satchel-sdk">GitHub</a>
   </div>
 </footer>
 </body>

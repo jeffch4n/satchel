@@ -2,21 +2,18 @@ import { createHash, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { FakeSheetsClient } from "../src/adapters/sheets.js";
-import { SheetsAdapter } from "../src/adapters/sheets.js";
-import { Satchel } from "../src/core/satchel.js";
 import {
-  handleConnect,
+  FakeSheetsClient,
   handleMcpRequest,
-  handleOAuth,
+  type HandlerDeps,
   openCredential,
   redactSecrets,
+  Satchel,
   sealCredential,
-  type ConnectDeps,
-  type GoogleSession,
-  type HandlerDeps,
-  type OAuthDeps,
-} from "../src/index.js";
+  SheetsAdapter,
+} from "@jeffch4n/satchel-sdk";
+import { handleConnect, type ConnectDeps, type GoogleSession } from "../src/server/connect.js";
+import { handleOAuth, type OAuthDeps } from "../src/server/oauth.js";
 
 const base = "https://satchel.test";
 

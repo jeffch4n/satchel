@@ -1,16 +1,18 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { Satchel, USER } from "../core/satchel.js";
-import { StorageBusyError } from "../adapters/sheets.js";
 import {
   credentialProblem,
+  depsFromEnv,
+  type HandlerDeps,
+  type KeyRing,
   openJson,
+  Satchel,
   sealCredential,
   sealJson,
-  type KeyRing,
+  StorageBusyError,
   type StorageTarget,
-} from "./credentials.js";
+  USER,
+} from "@jeffch4n/satchel-sdk";
 import { connectAgents, connectDepsFromEnv, type ConnectDeps, type GoogleSession } from "./connect.js";
-import { depsFromEnv, type HandlerDeps } from "./handler.js";
 import { agentId, esc, page } from "./setup.js";
 
 /**

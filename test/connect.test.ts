@@ -5,14 +5,12 @@ import {
   FakeSheetsClient,
   GitHubAdapter,
   MemoryAdapter,
-  handleConnect,
   openCredential,
   Satchel,
   SheetsAdapter,
   USER,
-  type ConnectDeps,
-  type GoogleSession,
-} from "../src/index.js";
+} from "@jeffch4n/satchel-sdk";
+import { handleConnect, type ConnectDeps, type GoogleSession } from "../src/server/connect.js";
 
 const key = randomBytes(32);
 const base = "https://satchel.test";

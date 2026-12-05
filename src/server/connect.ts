@@ -1,17 +1,46 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { auth as googleAuth } from "@googleapis/sheets";
 import pg from "pg";
-import { VersionConflictError, type StorageAdapter } from "../core/adapter.js";
-import { captureFacts, isCaptureSuggestion, quoteFromBody, reviewSuggestions, textLooksPrivate } from "../core/capture.js";
-import { AccessDeniedError, Satchel, USER, ValidationError } from "../core/satchel.js";
-import { PostgresAdapter } from "../adapters/postgres.js";
-import { GitHubAdapter, GitHubFetchClient } from "../adapters/github.js";
-import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
-import { handoffText } from "../core/handoff.js";
-import type { AgentGrant, ContextRecord, MovedTo, ThreadRecord } from "../core/types.js";
-import { openJson, openTarget, parseKeys, sealCredential, sealJson, sealTarget, type KeyRing, type StorageTarget } from "./credentials.js";
-import { checkPostgresUrl, followMove, moveStore, postgresLabel } from "./move.js";
-import { createSpace, joinSpace, leaveSpace, moveSpaceToPostgres } from "./spaces.js";
+import {
+  AccessDeniedError,
+  type AgentGrant,
+  captureFacts,
+  checkPostgresUrl,
+  type ContextRecord,
+  createSpace,
+  followMove,
+  GitHubAdapter,
+  GitHubFetchClient,
+  GoogleSheetsClient,
+  handoffText,
+  isCaptureSuggestion,
+  joinSpace,
+  type KeyRing,
+  leaveSpace,
+  type MovedTo,
+  moveSpaceToPostgres,
+  moveStore,
+  openJson,
+  openTarget,
+  parseKeys,
+  PostgresAdapter,
+  postgresLabel,
+  quoteFromBody,
+  reviewSuggestions,
+  Satchel,
+  sealCredential,
+  sealJson,
+  sealTarget,
+  SheetsAdapter,
+  type StorageAdapter,
+  StorageBusyError,
+  type StorageTarget,
+  textLooksPrivate,
+  type ThreadRecord,
+  USER,
+  ValidationError,
+  VersionConflictError,
+} from "@jeffch4n/satchel-sdk";
 import { agentId, agentName, agentPicker, esc, field, guideForGrant, listNames, page } from "./setup.js";
 
 /**

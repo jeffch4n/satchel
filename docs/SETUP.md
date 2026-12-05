@@ -65,7 +65,7 @@ CMD ["npx", "tsx", "-e", "import http from 'node:http'; import { depsFromEnv, ha
 
 ## 4. Migrating from Google Sheets to Postgres (or exporting Markdown)
 
-Use `scripts/migrate.ts` to move everything (records, manifest, and full log) with nothing lost:
+From a clone of the [SDK](https://github.com/jeffch4n/satchel-sdk), use `scripts/migrate.ts` to move everything (records, manifest, and full log) with nothing lost:
 
 ```sh
 # Migrate Google Sheets -> Postgres
@@ -78,4 +78,4 @@ DATABASE_URL=postgres://user:pass@host/db \
   npx tsx scripts/migrate.ts export ./satchel-backup
 ```
 
-On `/api/connect/manage`, **Move to Postgres or Supabase** does the same move in the browser: paste a connection URL and Satchel locks the sheet, copies everything (records, versions, history, grants, messages and read state), replays any write that landed during the copy, and leaves a sealed pointer in the sheet. Existing keys keep working because the server follows that pointer; keys minted after the move go straight to Postgres. Shared spaces move the same way (owner only), and every other member gets their own database login. Postgres spaces can also be created from the terminal with `scripts/space.ts`. How the locked move works: `src/server/move.ts`.
+On `/api/connect/manage`, **Move to Postgres or Supabase** does the same move in the browser: paste a connection URL and Satchel locks the sheet, copies everything (records, versions, history, grants, messages and read state), replays any write that landed during the copy, and leaves a sealed pointer in the sheet. Existing keys keep working because the server follows that pointer; keys minted after the move go straight to Postgres. Shared spaces move the same way (owner only), and every other member gets their own database login. Postgres spaces can also be created from the terminal with the SDK's `scripts/space.ts`. How the locked move works: [`src/server/move.ts`](https://github.com/jeffch4n/satchel-sdk/blob/main/src/server/move.ts) in the SDK.
