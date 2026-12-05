@@ -6,7 +6,7 @@ Satchel keeps one body of context (preferences, memories and active threads) in 
 
 | Path | What it is |
 | --- | --- |
-| `src/core/types.ts` | Record types: `preference`, `memory`, `thread` (Decided / Still open / Next step) |
+| `src/core/types.ts` | Record types: `preference`, `memory`, `thread` (Decided / Still open / Next step), `message` (agent inbox) |
 | `src/core/adapter.ts` | `StorageAdapter`, the contract every backend implements |
 | `src/core/satchel.ts` | `Satchel`: merge rules, status rules, per-agent grants, privacy, conflicts |
 | `src/core/files.ts` | The portable file export (Markdown + front matter, JSONL log) and `migrate()` |
@@ -69,7 +69,7 @@ Agents that support remote MCP (Grok, Grok Bot, Muse) connect to one stateless s
 2. The function decrypts it with `SATCHEL_SECRET` (AES-256-GCM). Inside are the agent's name and the user's own storage location and token.
 3. It connects to the user's Sheet or Postgres, applies the user's grants, answers, and disconnects.
 
-Tools: `satchel_handoff` (decided, still open, next step, plus preferences), `satchel_list`, `satchel_get`, `satchel_write`. Agents can't delete, can't read private records, and can't confirm anything without the user's word or evidence.
+Tools: `satchel_handoff` (unread messages, decided, still open, next step, plus preferences), `satchel_list`, `satchel_get`, `satchel_write`, and the agent inbox: `satchel_send_message`, `satchel_inbox`, `satchel_mark_read`. A message waits in the user's own storage until the recipient next calls Satchel; nothing is pushed. Agents can't delete, can't read private records, and can't confirm anything without the user's word or evidence.
 
 Deploy on Vercel with three environment variables: `SATCHEL_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (see `.env.example`). Never commit real values: this repository is public, and CI runs a secret scan.
 

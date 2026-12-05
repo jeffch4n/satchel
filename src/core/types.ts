@@ -1,8 +1,8 @@
 /** Format version written into every manifest and export. */
-export const FORMAT_VERSION = 1;
+export const FORMAT_VERSION = 2;
 
-export type RecordType = "preference" | "memory" | "thread";
-export const RECORD_TYPES: readonly RecordType[] = ["preference", "memory", "thread"];
+export type RecordType = "preference" | "memory" | "thread" | "message";
+export const RECORD_TYPES: readonly RecordType[] = ["preference", "memory", "thread", "message"];
 
 /**
  * How settled a record is. Only a user statement or evidence may make a record
@@ -56,7 +56,28 @@ export interface ThreadRecord extends BaseRecord {
   next: string;
 }
 
-export type ContextRecord = PreferenceRecord | MemoryRecord | ThreadRecord;
+/**
+ * A note one agent leaves in another agent's inbox. Agents can't be reached
+ * from outside, so a message waits in the user's own storage until the
+ * recipient next calls Satchel. The sender is `source.agent`.
+ *
+ * The text never changes after sending; only `readBy` grows.
+ */
+export interface MessageRecord extends BaseRecord {
+  type: "message";
+  /** Recipient agent name, "user" for the person, or "*" for every agent. */
+  to: string;
+  /** The message this answers, if any. */
+  replyTo?: string;
+  /** A thread this message is about, if any. */
+  threadId?: string;
+  /** After this the message drops out of inboxes and handoffs. ISO 8601. */
+  expiresAt: string;
+  /** Agents that have marked it read. A set: merged by union, never shrinks. */
+  readBy: string[];
+}
+
+export type ContextRecord = PreferenceRecord | MemoryRecord | ThreadRecord | MessageRecord;
 
 export type LogAction = "create" | "update" | "delete" | "conflict";
 

@@ -61,11 +61,48 @@ async function setup() {
 }
 
 describe("MCP server", () => {
-  it("lists the four tools", async () => {
+  it("lists the tools", async () => {
     const { connect } = await setup();
     const client = await connect("grok");
     const { tools } = await client.listTools();
-    expect(tools.map((t) => t.name).sort()).toEqual(["satchel_get", "satchel_handoff", "satchel_list", "satchel_write"]);
+    expect(tools.map((t) => t.name).sort()).toEqual([
+      "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_send_message", "satchel_write",
+    ]);
+  });
+
+  it("passes a message from one agent to another through the user's sheet", async () => {
+    const { connect, text, owner, trip } = await setup();
+    await owner.grant({ agent: "grok", read: ["preference", "thread", "message"], write: ["thread", "memory", "message"] });
+    await owner.grant({ agent: "muse", read: ["preference", "thread", "message"], write: ["message"] });
+    const grok = await connect("grok");
+    const muse = await connect("muse");
+
+    const bad = await grok.callTool({ name: "satchel_send_message", arguments: { to: "siri", body: "hi" } });
+    expect(bad.isError).toBe(true);
+    expect(text(bad)).toContain("You can message: grok, muse, user, *");
+
+    const sent = JSON.parse(text(await grok.callTool({
+      name: "satchel_send_message",
+      arguments: { to: "muse", body: "Jeff chose Hotel A; can you add it to the calendar?", threadId: trip.id, idempotencyKey: "k1" },
+    })));
+    expect(sent.status).toBe("written");
+    expect(sent.message.source.agent).toBe("grok");
+
+    const handoff = text(await muse.callTool({ name: "satchel_handoff", arguments: {} }));
+    expect(handoff).toContain("Messages for you (1):");
+    expect(handoff).toContain("From grok");
+    expect(handoff).toContain("Hotel A; can you add it");
+
+    const inbox = JSON.parse(text(await muse.callTool({ name: "satchel_inbox", arguments: {} })));
+    expect(inbox.messages).toHaveLength(1);
+    expect(inbox.youCanMessage).toEqual(["grok", "user", "*"]);
+    const marked = JSON.parse(text(await muse.callTool({ name: "satchel_mark_read", arguments: { ids: [sent.message.id] } })));
+    expect(marked.marked).toEqual([sent.message.id]);
+    expect(JSON.parse(text(await muse.callTool({ name: "satchel_inbox", arguments: {} }))).messages).toEqual([]);
+    expect(text(await muse.callTool({ name: "satchel_handoff", arguments: {} }))).not.toContain("Messages for you");
+
+    const outbox = JSON.parse(text(await grok.callTool({ name: "satchel_inbox", arguments: { sent: true } })));
+    expect(outbox.messages[0].readBy).toEqual(["muse"]);
   });
 
   it("hands off the active thread and never leaks private records", async () => {

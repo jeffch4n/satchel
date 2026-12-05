@@ -46,7 +46,7 @@ const spreadsheetId = await GoogleSheetsClient.create(oauth, "Satchel");
 const satchel = new Satchel(new SheetsAdapter(new GoogleSheetsClient(oauth, spreadsheetId)));
 await satchel.init();
 for (const agent of agents) {
-  await satchel.grant({ agent, read: ["preference", "memory", "thread"], write: ["memory", "thread"] });
+  await satchel.grant({ agent, read: ["preference", "memory", "thread", "message"], write: ["memory", "thread", "message"] });
 }
 await satchel.write(
   {

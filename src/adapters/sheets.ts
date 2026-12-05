@@ -5,14 +5,15 @@ import {
   type PutResult,
   type StorageAdapter,
 } from "../core/adapter.js";
-import type {
-  ContextRecord,
-  LogEvent,
-  Manifest,
-  MemoryKind,
-  RecordType,
-  Sensitivity,
-  Status,
+import {
+  RECORD_TYPES,
+  type ContextRecord,
+  type LogEvent,
+  type Manifest,
+  type MemoryKind,
+  type RecordType,
+  type Sensitivity,
+  type Status,
 } from "../core/types.js";
 
 /**
@@ -35,6 +36,7 @@ export const TABS = {
   preference: "Preferences",
   memory: "Memories",
   thread: "Threads",
+  message: "Messages",
   log: "Log",
 } as const;
 
@@ -47,6 +49,7 @@ export const HEADERS: Record<keyof typeof TABS, string[]> = {
   preference: COMMON,
   memory: [...COMMON, "kind"],
   thread: [...COMMON, "decided", "still_open", "next_step"],
+  message: [...COMMON, "to", "reply_to", "thread_id", "expires_at", "read_by"],
   log: ["at", "action", "record_id", "record_type", "agent", "version", "idempotency_key", "record_json"],
 };
 
@@ -61,6 +64,7 @@ function recordToRow(r: ContextRecord): string[] {
   ];
   if (r.type === "memory") row.push(r.kind);
   if (r.type === "thread") row.push(joinLines(r.decided), joinLines(r.open), r.next);
+  if (r.type === "message") row.push(r.to, r.replyTo ?? "", r.threadId ?? "", r.expiresAt, joinLines(r.readBy));
   return row;
 }
 
@@ -85,6 +89,12 @@ function rowToRecord(type: RecordType, row: string[]): ContextRecord {
       return { ...base, type, kind: (cell(11) || "semantic") as MemoryKind };
     case "thread":
       return { ...base, type, decided: splitLines(cell(11)), open: splitLines(cell(12)), next: cell(13) };
+    case "message": {
+      const m = { ...base, type, to: cell(11), expiresAt: cell(14), readBy: splitLines(cell(15)) };
+      if (cell(12)) Object.assign(m, { replyTo: cell(12) });
+      if (cell(13)) Object.assign(m, { threadId: cell(13) });
+      return m;
+    }
   }
 }
 
@@ -143,10 +153,10 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async list(type?: RecordType): Promise<ContextRecord[]> {
-    const types: RecordType[] = type ? [type] : ["preference", "memory", "thread"];
+    const types: readonly RecordType[] = type ? [type] : RECORD_TYPES;
     const out: ContextRecord[] = [];
     for (const t of types) {
-      for (const row of await this.client.readRows(TABS[t])) {
+      for (const row of await this.rows(t)) {
         if (row[0]) out.push(rowToRecord(t, row));
       }
     }
@@ -197,7 +207,7 @@ export class SheetsAdapter implements StorageAdapter {
 
   async importAll(records: ContextRecord[], log: LogEvent[]): Promise<void> {
     if ((await this.list()).length > 0) throw new StoreNotEmptyError(this.kind);
-    for (const t of ["preference", "memory", "thread"] as const) {
+    for (const t of RECORD_TYPES) {
       const rows = records.filter((r) => r.type === t).map(recordToRow);
       if (rows.length) await this.client.appendRows(TABS[t], rows);
     }
@@ -205,12 +215,27 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   private async find(id: string): Promise<{ record: ContextRecord; index: number } | null> {
-    for (const t of ["preference", "memory", "thread"] as const) {
-      const rows = await this.client.readRows(TABS[t]);
+    for (const t of RECORD_TYPES) {
+      const rows = await this.rows(t);
       const index = rows.findIndex((r) => r[0] === id);
       if (index >= 0) return { record: rowToRecord(t, rows[index]), index };
     }
     return null;
+  }
+
+  /**
+   * Rows of a record tab. A sheet made before a record type existed (such as
+   * Messages) gets the tab added the first time it is needed, so older
+   * Satchels keep working without a manual upgrade.
+   */
+  private async rows(type: RecordType): Promise<string[][]> {
+    try {
+      return await this.client.readRows(TABS[type]);
+    } catch (err) {
+      if ((await this.client.tabs()).includes(TABS[type])) throw err;
+      await this.client.addTab(TABS[type], HEADERS[type]);
+      return [];
+    }
   }
 
   private async seen(key: string): Promise<boolean> {
