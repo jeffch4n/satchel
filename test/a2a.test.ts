@@ -272,6 +272,8 @@ describe("A2A endpoint", () => {
     }
     expect(isPrivateAddress("169.254.169.254")).toBe(true);
     expect(isPrivateAddress("::ffff:192.168.1.1")).toBe(true);
+    expect(isPrivateAddress("::ffff:a9fe:a9fe")).toBe(true);
+    expect(isPrivateAddress("::ffff:7f00:1")).toBe(true);
     expect(isPrivateAddress("93.184.215.14")).toBe(false);
   });
 

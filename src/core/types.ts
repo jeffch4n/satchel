@@ -194,6 +194,8 @@ export interface SpaceLink {
 export interface Manifest {
   format: "satchel";
   formatVersion: number;
+  /** Monotonic version for optimistic locking on manifest updates. */
+  manifestVersion?: number;
   createdAt: string;
   grants: AgentGrant[];
   /** Absent in older manifests, which read as a private space. */

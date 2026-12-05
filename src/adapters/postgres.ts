@@ -34,7 +34,12 @@ export class PostgresAdapter implements StorageAdapter {
     this.ownsPool = typeof options.connection === "string";
     this.pool =
       typeof options.connection === "string"
-        ? new pg.Pool({ connectionString: options.connection })
+        ? new pg.Pool({
+            connectionString: options.connection,
+            max: 2,
+            connectionTimeoutMillis: 5_000,
+            idleTimeoutMillis: 10_000,
+          })
         : options.connection;
   }
 
@@ -77,10 +82,22 @@ export class PostgresAdapter implements StorageAdapter {
   }
 
   async setManifest(manifest: Manifest): Promise<void> {
+    const existing = await this.getManifest();
+    if (existing && manifest.manifestVersion !== undefined) {
+      const next: Manifest = { ...manifest, manifestVersion: manifest.manifestVersion + 1 };
+      const res = await this.pool.query(
+        `UPDATE ${this.s}.manifest SET data = $1
+         WHERE id = 1 AND COALESCE((data->>'manifestVersion')::int, 0) = $2`,
+        [next, manifest.manifestVersion],
+      );
+      if (res.rowCount !== 1) throw new VersionConflictError("manifest", manifest.manifestVersion, null);
+      return;
+    }
+    const next: Manifest = { ...manifest, manifestVersion: existing ? (existing.manifestVersion ?? 0) + 1 : (manifest.manifestVersion ?? 1) };
     await this.pool.query(
       `INSERT INTO ${this.s}.manifest (id, data) VALUES (1, $1)
        ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data`,
-      [manifest],
+      [next],
     );
   }
 
@@ -178,13 +195,16 @@ export class PostgresAdapter implements StorageAdapter {
     onDuplicateKey?: () => Promise<T>,
   ): Promise<T> {
     const c = await this.pool.connect();
+    let destroy = false;
     try {
       await c.query("BEGIN");
       const result = await fn(c);
       await c.query("COMMIT");
       return result;
     } catch (err) {
-      await c.query("ROLLBACK");
+      await c.query("ROLLBACK").catch(() => {
+        destroy = true;
+      });
       // Two retries of the same write raced: the other one won, so this is a replay.
       if (
         onDuplicateKey &&
@@ -196,7 +216,7 @@ export class PostgresAdapter implements StorageAdapter {
       }
       throw err;
     } finally {
-      c.release();
+      c.release(destroy);
     }
   }
 

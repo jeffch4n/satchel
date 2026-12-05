@@ -331,4 +331,43 @@ describe("shared spaces in the browser", () => {
     );
     expect(res.status).toBe(400);
   });
+
+  it("shows a paste-invite-link form when /api/connect/join is opened without ?space=", async () => {
+    const { d } = deps();
+    const res = await handleConnect(new Request(`${base}/api/connect/join`), d);
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).toContain("Join a shared space");
+    expect(body).toContain('name="space"');
+  });
+
+  it("reuses existing session on create-space, resolves conflicts inline, and undoes recent writes", async () => {
+    const { d, sheet } = deps();
+    const { session } = await connect(d, "?agents=muse");
+
+    // Create a shared space while already signed in — no OAuth redirect!
+    const made = await handleConnect(
+      new Request(`${base}/api/connect?action=create-space&space=Trip&name=Jeff&role=reader`, { headers: { cookie: session } }),
+      d,
+    );
+    expect(made.status).toBe(200);
+    expect(await made.text()).toContain("Trip is ready");
+
+    // Trigger a conflict & an update, then resolve conflict and undo from /api/connect/manage.
+    const satchel = new Satchel(new SheetsAdapter(sheet()!));
+    const created = await satchel.write({ type: "preference", title: "Window seat" }, { agent: "muse" });
+    if (created.status !== "written") throw new Error("expected written");
+    await satchel.write({ id: created.record.id, type: "preference", title: "Aisle seat" }, { agent: USER, ifVersion: 1 });
+    await satchel.write({ id: created.record.id, type: "preference", title: "Middle seat" }, { agent: "muse", ifVersion: 1 });
+    expect(await satchel.conflicts()).toHaveLength(1);
+
+    const resolve = await act(d, session, { action: "resolve-conflict", recordId: created.record.id, choice: "proposed" });
+    expect(resolve.status).toBe(303);
+    expect((await satchel.storage.get(created.record.id))?.title).toBe("Middle seat");
+    expect(await satchel.conflicts()).toHaveLength(0);
+
+    const undone = await act(d, session, { action: "undo-event", recordId: created.record.id, version: "3" });
+    expect(undone.status).toBe(303);
+    expect((await satchel.storage.get(created.record.id))?.title).toBe("Aisle seat");
+  });
 });

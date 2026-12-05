@@ -1,9 +1,9 @@
 import { VersionConflictError, type StorageAdapter } from "../core/adapter.js";
-import { migrate } from "../core/files.js";
+import { exportFiles, importFiles } from "../core/files.js";
 import { SYSTEM, ValidationError } from "../core/satchel.js";
 import type { LogEvent, Manifest, MovedTo } from "../core/types.js";
 import { StorageBusyError } from "../adapters/sheets.js";
-import { openTarget, type StorageTarget } from "./credentials.js";
+import { openTarget, type KeyRing, type StorageTarget } from "./credentials.js";
 
 /**
  * Moving a Satchel (private or shared) from one backend to another, e.g. a
@@ -87,11 +87,22 @@ export async function moveStore(o: MoveOptions): Promise<MoveResult> {
   let committed = false;
   try {
     await sleep(o.settleMs ?? 4000);
-    await migrate(o.from, o.to);
+    // Copy records and history, then write the manifest once. Adapters that
+    // count every setManifest bump the version when the lock is taken; that
+    // bump is bookkeeping, so the new home keeps the version the user had.
+    const files = await exportFiles(o.from);
+    const latest = strip((await o.from.getManifest()) ?? start);
+    if (
+      latest.manifestVersion !== undefined &&
+      start.manifestVersion !== undefined &&
+      latest.manifestVersion === start.manifestVersion + 1
+    ) {
+      latest.manifestVersion = start.manifestVersion;
+    }
+    const home = o.finalize ? o.finalize(structuredClone(latest)) : latest;
+    files["manifest.json"] = JSON.stringify(home);
+    await importFiles(o.to, files);
     let caughtUp = await catchUp(o.from, o.to, { prune: true });
-
-    const home = strip((await o.from.getManifest()) ?? start);
-    await o.to.setManifest(o.finalize ? o.finalize(structuredClone(home)) : home);
     const movedTo: MovedTo = {
       kind: o.to.kind,
       at: new Date(now()).toISOString(),
@@ -99,14 +110,16 @@ export async function moveStore(o: MoveOptions): Promise<MoveResult> {
       ...(o.members && Object.keys(o.members).length ? { members: o.members } : {}),
       ...(o.label ? { label: o.label } : {}),
     };
-    await o.from.setManifest({ ...home, movedTo });
+    // The source keeps the version its own adapter counted, including the lock.
+    const onSource = strip((await o.from.getManifest()) ?? start);
+    await o.from.setManifest({ ...onSource, movedTo });
     committed = true;
 
     // A write that read the manifest before the lock may still have landed. Carry it over.
     caughtUp += await catchUp(o.from, o.to, { prune: false });
     const after = await o.from.getManifest();
     // ...and if it rewrote the manifest, it dropped the pointer: put it back.
-    if (!after?.movedTo) await o.from.setManifest({ ...strip(after ?? home), movedTo });
+    if (!after?.movedTo) await o.from.setManifest({ ...strip(after ?? onSource), movedTo });
     return { records: (await o.to.list()).length, events: (await o.to.readLog()).length, caughtUp };
   } catch (err) {
     if (committed) throw err;
@@ -166,7 +179,7 @@ async function replay(to: StorageAdapter, e: LogEvent): Promise<void> {
 
 /** What the server needs to follow a moved store. */
 export interface FollowDeps<S extends { adapter: StorageAdapter; close?: () => Promise<void> }> {
-  key: Buffer;
+  key: KeyRing;
   open: (target: StorageTarget) => Promise<S>;
   clock?: () => number;
 }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { sheets as googleSheets, type sheets_v4 } from "@googleapis/sheets";
 import {
   StoreNotEmptyError,
@@ -53,12 +54,23 @@ const COMMON = [
 ];
 export const HEADERS: Record<keyof typeof TABS, string[]> = {
   manifest: ["key", "value"],
-  preference: COMMON,
-  memory: [...COMMON, "kind"],
-  thread: [...COMMON, "decided", "still_open", "next_step", "assignee"],
-  message: [...COMMON, "to", "reply_to", "thread_id", "expires_at", "read_by"],
+  preference: [...COMMON, "row_hash"],
+  memory: [...COMMON, "kind", "row_hash"],
+  thread: [...COMMON, "decided", "still_open", "next_step", "assignee", "row_hash"],
+  message: [...COMMON, "to", "reply_to", "thread_id", "expires_at", "read_by", "row_hash"],
   log: ["at", "action", "record_id", "record_type", "agent", "version", "idempotency_key", "record_json"],
 };
+
+const HASH_COL: Record<RecordType, number> = { preference: 11, memory: 12, thread: 15, message: 16 };
+
+/** Content hash of human-editable fields so manual Sheet edits aren't silently overwritten. */
+function rowHash(r: ContextRecord): string {
+  const parts = [r.title, r.body, r.status, r.sensitivity];
+  if (r.type === "memory") parts.push(r.kind);
+  if (r.type === "thread") parts.push(joinLines(r.decided), joinLines(r.open), r.next, r.assignee ?? "");
+  if (r.type === "message") parts.push(r.to, r.replyTo ?? "", r.threadId ?? "", r.expiresAt, joinLines(r.readBy));
+  return createHash("sha256").update(parts.join("\0")).digest("base64url").slice(0, 12);
+}
 
 // List items are one per line in a cell, so people can read and edit them.
 const joinLines = (items: string[]) => items.join("\n");
@@ -72,6 +84,7 @@ function recordToRow(r: ContextRecord): string[] {
   if (r.type === "memory") row.push(r.kind);
   if (r.type === "thread") row.push(joinLines(r.decided), joinLines(r.open), r.next, r.assignee ?? "");
   if (r.type === "message") row.push(r.to, r.replyTo ?? "", r.threadId ?? "", r.expiresAt, joinLines(r.readBy));
+  row.push(rowHash(r));
   return row;
 }
 
@@ -161,6 +174,7 @@ export class SheetsAdapter implements StorageAdapter {
   private tabs?: Map<string, string[][]>;
   private log?: string[][];
   private loading?: Promise<void>;
+  private batchQueue?: RowWrite[];
 
   constructor(
     private readonly client: SheetsClient,
@@ -189,7 +203,12 @@ export class SheetsAdapter implements StorageAdapter {
     this.begin();
     const rows = (await this.records()).get(TABS.manifest)!;
     const index = rows.findIndex((r) => r[0] === "manifest");
-    const row = ["manifest", JSON.stringify(manifest)];
+    const existing: Manifest | null = index >= 0 ? JSON.parse(rows[index][1]) : null;
+    if (existing && manifest.manifestVersion !== undefined && (existing.manifestVersion ?? 0) !== manifest.manifestVersion) {
+      throw new VersionConflictError("manifest", manifest.manifestVersion, null);
+    }
+    const next: Manifest = { ...manifest, manifestVersion: existing ? (existing.manifestVersion ?? 0) + 1 : (manifest.manifestVersion ?? 1) };
+    const row = ["manifest", JSON.stringify(next)];
     await this.commit([index < 0 ? { kind: "append", tab: TABS.manifest, rows: [row] } : { kind: "update", tab: TABS.manifest, index, row }]);
   }
 
@@ -218,6 +237,9 @@ export class SheetsAdapter implements StorageAdapter {
       return { record: (await this.find(record.id))?.record ?? record, replayed: true };
     }
     const found = await this.find(record.id);
+    if (found?.handEdited) {
+      throw new VersionConflictError(record.id, ifVersion, found.record);
+    }
     if ((found?.record.version ?? 0) !== ifVersion) {
       throw new VersionConflictError(record.id, ifVersion, found?.record ?? null);
     }
@@ -275,9 +297,44 @@ export class SheetsAdapter implements StorageAdapter {
     if (changes.length) await this.commit(changes);
   }
 
+  /**
+   * Buffer multiple writes (such as markRead across many messages) into a single
+   * Sheets API batchUpdate request.
+   */
+  async runBatch<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.batchQueue) return fn();
+    this.batchQueue = [];
+    try {
+      const result = await fn();
+      const pending = this.batchQueue;
+      this.batchQueue = undefined;
+      if (pending.length) {
+        try {
+          await this.client.write(pending);
+        } catch (err) {
+          this.tabs = undefined;
+          this.log = undefined;
+          throw err;
+        }
+      }
+      return result;
+    } catch (err) {
+      this.batchQueue = undefined;
+      this.tabs = undefined;
+      this.log = undefined;
+      throw err;
+    }
+  }
+
+  /** Drop the request cache so the next call re-reads the sheet (used on conflict retries). */
+  invalidateCache(): void {
+    this.tabs = undefined;
+    this.log = undefined;
+  }
+
   /** Without the request cache, every call starts from a fresh read. */
   private begin(): void {
-    if (!this.opts.cache) {
+    if (!this.opts.cache && !this.batchQueue) {
       this.tabs = undefined;
       this.log = undefined;
     }
@@ -324,12 +381,16 @@ export class SheetsAdapter implements StorageAdapter {
 
   /** Write, then mirror the change into what this adapter has loaded. */
   private async commit(changes: RowWrite[]): Promise<void> {
-    try {
-      await this.client.write(changes);
-    } catch (err) {
-      this.tabs = undefined;
-      this.log = undefined;
-      throw err;
+    if (this.batchQueue) {
+      this.batchQueue.push(...changes);
+    } else {
+      try {
+        await this.client.write(changes);
+      } catch (err) {
+        this.tabs = undefined;
+        this.log = undefined;
+        throw err;
+      }
     }
     for (const c of changes) {
       const rows = c.tab === TABS.log ? this.log : this.tabs?.get(c.tab);
@@ -340,12 +401,17 @@ export class SheetsAdapter implements StorageAdapter {
     }
   }
 
-  private async find(id: string): Promise<{ record: ContextRecord; index: number } | null> {
+  private async find(id: string): Promise<{ record: ContextRecord; index: number; handEdited: boolean } | null> {
     const tabs = await this.records();
     for (const t of RECORD_TYPES) {
       const rows = tabs.get(TABS[t])!;
       const index = rows.findIndex((r) => r[0] === id);
-      if (index >= 0) return { record: rowToRecord(t, rows[index]), index };
+      if (index >= 0) {
+        const record = rowToRecord(t, rows[index]);
+        const storedHash = rows[index][HASH_COL[t]] ?? "";
+        const handEdited = Boolean(storedHash && storedHash !== rowHash(record));
+        return { record, index, handEdited };
+      }
     }
     return null;
   }

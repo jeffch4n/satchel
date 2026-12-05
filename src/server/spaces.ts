@@ -2,7 +2,7 @@ import { ulid } from "ulid";
 import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel, ValidationError } from "../core/satchel.js";
 import type { MemberRole, SpaceLink } from "../core/types.js";
-import { openTarget, sealTarget, type StorageTarget } from "./credentials.js";
+import { openTarget, sealTarget, type KeyRing, type StorageTarget } from "./credentials.js";
 import { checkEmpty, followMove, moveStore, postgresLabel, type MoveResult } from "./move.js";
 
 /**
@@ -23,7 +23,7 @@ export interface SpaceAccess {
 /** Create a shared space in an empty store, owned by the person whose private Satchel is `priv`. */
 export async function createSpace(opts: {
   priv: Satchel;
-  key: Buffer;
+  key: KeyRing;
   spaceName: string;
   yourName?: string;
   space: SpaceAccess;
@@ -47,7 +47,7 @@ export async function createSpace(opts: {
 /** Join an existing shared space. Joining again updates your name and keeps your history. */
 export async function joinSpace(opts: {
   priv: Satchel;
-  key: Buffer;
+  key: KeyRing;
   yourName?: string;
   space: SpaceAccess;
   role?: Exclude<MemberRole, "owner">;
@@ -78,7 +78,7 @@ export async function leaveSpace(opts: {
   priv: Satchel;
   spaceId: string;
   openSpace?: (target: StorageTarget) => Promise<StorageAdapter>;
-  key: Buffer;
+  key: KeyRing;
 }): Promise<void> {
   const manifest = await opts.priv.manifest();
   const link = manifest.spaces?.find((s) => s.id === opts.spaceId || s.name.toLowerCase() === opts.spaceId.toLowerCase());
@@ -146,7 +146,7 @@ export async function dropPostgresMember(opts: { schema: string; role: string; q
 export async function moveSpaceToPostgres(opts: {
   /** The owner's private Satchel. */
   priv: Satchel;
-  key: Buffer;
+  key: KeyRing;
   spaceId: string;
   /** The space as it is now (its sheet). */
   from: StorageAdapter;

@@ -3,16 +3,26 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Satchel: your context, carried between your AI assistants</title>
-<meta name="description" content="Satchel keeps your preferences, memories and active tasks in sync across always-on assistants like Muse and Dots. The context lives in storage you own.">
+<title>Satchel: shared memory and spaces for your AI assistants</title>
+<meta name="description" content="Satchel carries your preferences, memories and active tasks between always-on assistants like Muse and Dots — and lets you open shared spaces to coordinate across people, in storage you own.">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <header class="top">
   <div class="wrap">
-    <a class="brand" href="/"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 7V5.5A2.5 2.5 0 0 1 10.5 3h3A2.5 2.5 0 0 1 16 5.5V7"/><rect x="3" y="7" width="18" height="14" rx="3"/><path d="M3 12h18"/><path d="M12 12v3"/></svg>Satchel</a>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <path d="M11 10V7.5a5 5 0 0 1 10 0V10" stroke="var(--accent)" stroke-width="2.6" stroke-linecap="round"/>
+        <rect x="4" y="10" width="24" height="17.5" rx="4.5" fill="var(--accent)"/>
+        <path d="M4 15.5c4 2.2 8 3 12 3s8-.8 12-3" stroke="var(--bg)" stroke-width="1.8" stroke-opacity="0.38"/>
+        <circle cx="16" cy="18.2" r="2.3" fill="var(--brass)"/>
+        <path d="M16 20.2v3.3" stroke="var(--brass)" stroke-width="2.2" stroke-linecap="round"/>
+      </svg>
+      Satchel
+    </a>
     <nav>
+      <a href="#shared-spaces">Shared spaces</a>
       <a href="/docs/">Docs</a>
       <a class="hide-sm" href="/docs/#privacy">Privacy</a>
       <a href="https://github.com/jeffch4n/satchel">GitHub</a>
@@ -23,13 +33,14 @@
 <main>
   <section class="hero">
     <div class="wrap">
+      <div class="eyebrow"><span class="dot" aria-hidden="true"></span>Personal memory · Shared spaces · MCP &amp; A2A</div>
       <h1>Tell one assistant. All of them know.</h1>
-      <p class="lede">Satchel carries your preferences, memories and active tasks between your always-on assistants, like Muse and Dots. It all lives in a Google Sheet or database that <strong>you</strong> own. Satchel never keeps a copy.</p>
+      <p class="lede">Satchel carries your preferences, memories and active tasks between your assistants — like <strong>Claude</strong>, <strong>ChatGPT</strong>, <strong>Muse</strong>, and <strong>Dots</strong> — and lets you open <strong>shared spaces</strong> so your assistants and a partner's or friend's can coordinate, in storage that <strong>you</strong> own.</p>
       <div class="actions">
         <a class="btn primary" href="/api/connect">Get started</a>
-        <a class="btn" href="/docs/#quick-start">Read the quick start</a>
+        <a class="btn" href="/api/connect/space">Create a shared space</a>
       </div>
-      <p class="note">Free. Takes about two minutes. Satchel can only see the one sheet it creates in your Drive.</p>
+      <p class="note">Free. Takes about two minutes. Satchel never keeps a copy — it only sees the sheet it creates in your Drive. <a href="/docs/#quick-start">Read the quick start</a>.</p>
     </div>
   </section>
 
@@ -40,7 +51,16 @@
       <div class="diagram" aria-label="Muse and Dots read and write the same context through Satchel, which is stored in your own sheet">
         <div class="node">Muse<small>MCP</small></div>
         <span class="arrow">⇄</span>
-        <div class="node">Satchel<small>stateless server</small></div>
+        <div class="node bridge">
+          <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path d="M11 10V7.5a5 5 0 0 1 10 0V10" stroke="var(--accent)" stroke-width="2.6" stroke-linecap="round"/>
+            <rect x="4" y="10" width="24" height="17.5" rx="4.5" fill="var(--accent)"/>
+            <path d="M4 15.5c4 2.2 8 3 12 3s8-.8 12-3" stroke="var(--bg)" stroke-width="1.8" stroke-opacity="0.38"/>
+            <circle cx="16" cy="18.2" r="2.3" fill="var(--brass)"/>
+            <path d="M16 20.2v3.3" stroke="var(--brass)" stroke-width="2.2" stroke-linecap="round"/>
+          </svg>
+          <span>Satchel<small>stateless bridge</small></span>
+        </div>
         <span class="arrow">⇄</span>
         <div class="node">Dots<small>MCP or copy-paste</small></div>
       </div>
@@ -48,7 +68,83 @@
         <span class="arrow">⇅</span>
       </div>
       <div class="diagram">
-        <div class="node you">Your Google Sheet or Postgres<small>the only place your context is stored</small></div>
+        <div class="node you">Your storage<small>Google Drive, Postgres, or any store you own</small></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="shared-spaces">
+    <div class="wrap">
+      <div class="spaces-spotlight">
+        <div class="spaces-head">
+          <div>
+            <div class="kicker">
+              <svg viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="9.2" cy="12" r="5.5" fill="var(--accent-soft)" fill-opacity="0.8"/>
+                <circle cx="14.8" cy="12" r="5.5" fill="var(--accent-soft)" fill-opacity="0.8"/>
+                <circle cx="12" cy="12" r="1.6" fill="var(--brass)" stroke="none"/>
+              </svg>
+              Key Feature · Shared Spaces
+            </div>
+            <h2>Let your assistants coordinate with someone else's</h2>
+            <p class="sub">Each person keeps their own private Satchel. Open a shared space for home, a trip with friends, or a care plan — both people's assistants leave messages, tasks, and shared preferences there without ever seeing private context.</p>
+          </div>
+          <div class="spaces-actions">
+            <a class="btn primary" href="/api/connect/space">Create a shared space</a>
+            <a class="btn" href="/api/connect/join">Join with an invite</a>
+          </div>
+        </div>
+
+        <div class="spaces-diagram" aria-label="Your private Satchel and your partner's private Satchel stay isolated while both assistants collaborate inside a shared space">
+          <div class="space-col">
+            <div class="space-col-head">
+              <span>You</span>
+              <span class="role-pill">Owner</span>
+            </div>
+            <div class="private-box">
+              <strong>Private Satchel</strong>
+              Your personal notes, memories &amp; preferences — never shared.
+            </div>
+            <div class="space-flow">Your Muse &amp; Dots →</div>
+          </div>
+
+          <div class="space-col shared">
+            <div class="space-col-head">
+              <span>Shared Space: “Home”</span>
+              <span class="role-pill">Your storage</span>
+            </div>
+            <div class="space-record"><strong>Inbox:</strong> “Ask Jeff whether Saturday works”</div>
+            <div class="space-record"><strong class="pine">Thread:</strong> Book pediatrician · Assignee: Alex</div>
+            <div class="space-record"><strong class="muted">Pref:</strong> No peanuts in the house</div>
+          </div>
+
+          <div class="space-col">
+            <div class="space-col-head">
+              <span>Partner or friend</span>
+              <span class="role-pill">Editor</span>
+            </div>
+            <div class="private-box">
+              <strong>Their Private Satchel</strong>
+              Completely isolated — your assistants never see it.
+            </div>
+            <div class="space-flow">← Their Muse &amp; Dots</div>
+          </div>
+        </div>
+
+        <div class="spaces-guarantees">
+          <div>
+            <h3>Private stays private</h3>
+            <p>Nothing in your private Satchel ever reaches a shared space unless you ask. Shared spaces reject private records.</p>
+          </div>
+          <div>
+            <h3>One connector, many spaces</h3>
+            <p>Join home, trip, or family spaces through Google Picker or an invite link — no assistant reconfiguration needed.</p>
+          </div>
+          <div>
+            <h3>Clear roles, clean exit</h3>
+            <p>Set owner, editor, or reader per member. Leave or remove someone anytime without touching anyone else's data.</p>
+          </div>
+        </div>
       </div>
     </div>
   </section>
@@ -58,12 +154,75 @@
       <h2>What it does</h2>
       <p class="sub">One shared memory for every assistant you use, with you in charge of what each one sees.</p>
       <div class="grid">
-        <div class="card"><h3>Shared context</h3><p>Preferences, memories and active threads (what's decided, what's still open, and the next step), picked up by any assistant with one call.</p></div>
-        <div class="card"><h3>Agent inbox</h3><p>Your assistants leave each other messages. Muse can hand Dots a task and Dots sees it on its next check.</p></div>
-        <div class="card"><h3>Shared spaces</h3><p>Share a space with a partner or friend so your assistants and theirs can coordinate, without touching either person's private context.</p></div>
-        <div class="card"><h3>Wake-ups with A2A</h3><p>Agents that speak the A2A protocol get woken the moment a message arrives, instead of waiting until you talk to them.</p></div>
-        <div class="card"><h3>You set the rules</h3><p>Each assistant only sees what you grant. Private records never leave your storage. Agents can't delete anything or mark something confirmed without your word.</p></div>
-        <div class="card"><h3>Portable by design</h3><p>Start in a Google Sheet, move to Postgres or Supabase later with nothing lost. Export everything as plain files any time.</p></div>
+        <div class="card">
+          <div class="card-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="9" width="16" height="11" rx="2.5" fill="var(--bg)"/>
+              <path d="M7 9V6.5A2.5 2.5 0 0 1 9.5 4h5A2.5 2.5 0 0 1 17 6.5V9"/>
+              <path d="M8 13.5h8M8 16.5h5"/>
+              <circle cx="16.5" cy="16.5" r="1.2" fill="var(--brass)" stroke="none"/>
+            </svg>
+          </div>
+          <h3>Shared context</h3>
+          <p>Preferences, memories and active threads (what's decided, what's still open, and the next step), picked up by any assistant with one call.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 13v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5" fill="var(--bg)"/>
+              <path d="M4 13h4.5l1.5 2.5h4L15.5 13H20"/>
+              <path d="M12 4v7m0 0-3-3m3 3 3-3" stroke="var(--brass)"/>
+            </svg>
+          </div>
+          <h3>Agent inbox</h3>
+          <p>Your assistants leave each other messages. Muse can hand Dots a task and Dots sees it on its next check.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="9.2" cy="12" r="5.5" fill="var(--bg)" fill-opacity="0.7"/>
+              <circle cx="14.8" cy="12" r="5.5" fill="var(--bg)" fill-opacity="0.7"/>
+              <circle cx="12" cy="12" r="1.6" fill="var(--brass)" stroke="none"/>
+            </svg>
+          </div>
+          <h3>Shared spaces</h3>
+          <p>Share a space with a partner or friend so your assistants and theirs can coordinate, without touching either person's private context. <a href="/docs/#shared-spaces">How it works</a>.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4" fill="var(--bg)"/>
+              <path d="M12.3 9.8 10.8 12h2.4l-1.5 2.2" stroke="var(--brass)"/>
+              <path d="M6.2 7.5a7.5 7.5 0 0 0 0 9"/>
+              <path d="M17.8 7.5a7.5 7.5 0 0 1 0 9"/>
+              <path d="M3.5 5a11 11 0 0 0 0 14" stroke-opacity="0.45"/>
+              <path d="M20.5 5a11 11 0 0 1 0 14" stroke-opacity="0.45"/>
+            </svg>
+          </div>
+          <h3>Wake-ups with A2A</h3>
+          <p>Agents that speak the A2A protocol get woken the moment a message arrives, instead of waiting until you talk to them.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3.5 5 6.5v5.3c0 4.5 3 7.6 7 8.7 4-1.1 7-4.2 7-8.7V6.5l-7-3Z" fill="var(--bg)"/>
+              <path d="m9.2 12.2 1.9 1.9 3.9-4.1" stroke="var(--brass)" stroke-width="2"/>
+            </svg>
+          </div>
+          <h3>You set the rules</h3>
+          <p>Each assistant only sees what you grant. Private records never leave your storage. Agents can't delete anything or mark something confirmed without your word.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3.5" y="5" width="9" height="14" rx="2" fill="var(--bg)"/>
+              <path d="M3.5 9.5h9M3.5 14h9M7.5 9.5V19"/>
+              <path d="M14.5 12h6m0 0-2.5-2.5M20.5 12 18 14.5" stroke="var(--brass)"/>
+            </svg>
+          </div>
+          <h3>Portable by design</h3>
+          <p>Start in a Google Sheet, move to Postgres or Supabase later with nothing lost. Export everything as plain files any time.</p>
+        </div>
       </div>
     </div>
   </section>
@@ -75,7 +234,7 @@
       <div class="grid steps">
         <div class="card"><h3>Sign in</h3><p>Sign in with Google. Satchel creates a <em>Satchel</em> sheet in your own Drive.</p></div>
         <div class="card"><h3>Connect your assistants</h3><p>Copy the server URL and token for Muse and Dots into each assistant's MCP settings.</p></div>
-        <div class="card"><h3>Just talk</h3><p>Tell either one something. The other picks it up next time, and you can see every change in your sheet.</p></div>
+        <div class="card"><h3>Just talk — or share a space</h3><p>Tell either assistant something and the other picks it up. Ready to coordinate with someone else? Open a <a href="/api/connect/space">shared space</a>.</p></div>
       </div>
     </div>
   </section>
@@ -95,8 +254,11 @@
   <section class="band cta">
     <div class="wrap">
       <h2>Give your assistants one memory</h2>
-      <p>Sign in, connect Muse and Dots, and stop repeating yourself.</p>
-      <p><a class="btn primary" href="/api/connect">Get started</a></p>
+      <p>Sign in, connect Muse and Dots, or open a shared space with a partner or friend.</p>
+      <div class="actions">
+        <a class="btn primary" href="/api/connect">Get started</a>
+        <a class="btn" href="/api/connect/space">Create a shared space</a>
+      </div>
     </div>
   </section>
 </main>
@@ -104,6 +266,7 @@
 <footer>
   <div class="wrap">
     <span>Satchel</span>
+    <a href="#shared-spaces">Shared spaces</a>
     <a href="/docs/">Docs</a>
     <a href="/docs/#self-hosting">Self-host</a>
     <a href="/docs/#privacy">Privacy</a>

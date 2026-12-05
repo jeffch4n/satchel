@@ -1,12 +1,35 @@
+import { createHash } from "node:crypto";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { auth as googleAuth } from "@googleapis/sheets";
 import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel } from "../core/satchel.js";
 import { PostgresAdapter } from "../adapters/postgres.js";
 import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
-import { credentialProblem, InvalidCredentialError, openCredential, openTarget, parseKey, type StorageTarget } from "./credentials.js";
+import {
+  credentialProblem,
+  InvalidCredentialError,
+  openCredential,
+  openTarget,
+  parseKeys,
+  type KeyRing,
+  type StorageTarget,
+} from "./credentials.js";
 import { followMove } from "./move.js";
 import { buildMcpServer, type SpaceHandle } from "./tools.js";
+
+/** Bounded warm-lambda cache of Google OAuth access tokens (never persisted). */
+const accessTokenCache = new Map<string, { token: string; expiry: number }>();
+const MAX_TOKEN_CACHE = 200;
+
+function tokenCacheKey(refreshToken: string): string {
+  return createHash("sha256").update(refreshToken).digest("base64url");
+}
+
+function redactSecrets(text: string): string {
+  return text
+    .replace(/(sat1_|spc1_|satw1_|ss1_|st1_|jt1_)[A-Za-z0-9_-]+/g, "$1[redacted]")
+    .replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, "postgres://[redacted]");
+}
 
 export interface OpenedStorage {
   adapter: StorageAdapter;
@@ -14,8 +37,8 @@ export interface OpenedStorage {
 }
 
 export interface HandlerDeps {
-  /** The 32-byte key that seals credentials. */
-  key: Buffer;
+  /** The 32-byte key (or key ring, primary first) that seals credentials. */
+  key: KeyRing;
   /** Connect to the user's storage. Overridable for tests. */
   openStorage: (target: StorageTarget) => Promise<OpenedStorage>;
   /** Outbound HTTP for A2A wake-ups. Overridable for tests. */
@@ -27,14 +50,29 @@ export interface HandlerDeps {
 /** Default deps from environment variables, for deployment. */
 export function depsFromEnv(env: Record<string, string | undefined> = process.env): HandlerDeps {
   return {
-    key: parseKey(env.SATCHEL_SECRET),
+    key: parseKeys(env.SATCHEL_SECRET, env.SATCHEL_SECRET_PREVIOUS),
     openStorage: async (target) => {
       if (target.kind === "postgres") {
         const adapter = new PostgresAdapter({ connection: target.url, schema: target.schema });
         return { adapter, close: () => adapter.close() };
       }
       const oauth = new googleAuth.OAuth2(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET);
-      oauth.setCredentials({ refresh_token: target.refreshToken });
+      const cacheKey = tokenCacheKey(target.refreshToken);
+      const cached = accessTokenCache.get(cacheKey);
+      if (cached && cached.expiry > Date.now() + 60_000) {
+        oauth.setCredentials({ refresh_token: target.refreshToken, access_token: cached.token, expiry_date: cached.expiry });
+      } else {
+        oauth.setCredentials({ refresh_token: target.refreshToken });
+      }
+      oauth.on("tokens", (t) => {
+        if (t.access_token && t.expiry_date) {
+          if (accessTokenCache.size >= MAX_TOKEN_CACHE) {
+            const oldest = accessTokenCache.keys().next().value;
+            if (oldest) accessTokenCache.delete(oldest);
+          }
+          accessTokenCache.set(cacheKey, { token: t.access_token, expiry: t.expiry_date });
+        }
+      });
       // A new adapter per request, so it may keep what it read for the request:
       // one Sheets read serves every lookup a tool call makes.
       return { adapter: new SheetsAdapter(new GoogleSheetsClient(oauth, target.spreadsheetId), { cache: true }) };
@@ -123,7 +161,12 @@ export async function handleMcpRequest(req: Request, deps: HandlerDeps): Promise
     return new Response(body || null, { status: res.status, headers: res.headers });
   } catch (err) {
     if (err instanceof StorageBusyError) return busy(err);
-    throw err;
+    const msg = redactSecrets((err as Error)?.message ?? "Internal server error");
+    console.error("[satchel/mcp]", msg);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } }), {
+      status: 500,
+      headers: { "content-type": "application/json" },
+    });
   } finally {
     await Promise.all(opened.map((s) => s.close?.().catch(() => undefined)));
   }
@@ -143,6 +186,8 @@ async function sharedSpaces(
   const manifest = await priv.storage.getManifest();
   const memberId = manifest?.owner?.memberId;
   if (!memberId || !manifest?.spaces?.length) return [];
+  const privateGrant = manifest.grants.find((g) => g.agent === agent);
+  const ceiling = privateGrant ? { read: privateGrant.read, write: privateGrant.write } : undefined;
   return manifest.spaces.map((link) => {
     let opening: Promise<Satchel> | undefined;
     return {
@@ -161,7 +206,7 @@ async function sharedSpaces(
           if (space?.space?.id !== link.id) throw new Error("This space was moved or deleted");
           // The space moved since this member last used it: keep their own link pointing at the new home.
           if (movedTarget) await priv.linkSpace({ ...link, target: movedTarget }).catch(() => undefined);
-          return new Satchel(storage.adapter);
+          return new Satchel(storage.adapter, { ceiling });
         })()),
     };
   });
