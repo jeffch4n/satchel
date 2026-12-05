@@ -114,8 +114,23 @@ describe("browser sign-in", () => {
     const tokens = [...page.matchAll(/<code class="secret">(sat1_[A-Za-z0-9_-]+)<\/code>/g)].map((m) => m[1]);
     expect(tokens.map((t) => openCredential(t, key).agent)).toEqual(["dots", "muse"]);
     const satchel = new Satchel(new SheetsAdapter(sheet()!));
-    expect((await satchel.storage.getManifest())?.grants.map((g) => g.agent)).toEqual(["grok", "muse", "dots"]);
+    expect((await satchel.storage.getManifest())?.grants.map((g) => g.agent).sort()).toEqual(["dots", "grok", "muse"]);
     expect(await satchel.list(USER)).toHaveLength(1);
+  });
+
+  it("tops up an older grant when the agent connects again, and lets it suggest preferences", async () => {
+    const { d, sheet } = deps();
+    const first = await start(d, "?agents=muse");
+    await handleConnect(new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(first.state)}`, { headers: { cookie: first.cookie } }), d);
+    const satchel = new Satchel(new SheetsAdapter(sheet()!));
+    await satchel.grant({ agent: "muse", read: ["memory"], write: ["memory"], });
+    const again = await start(d, "?agents=muse");
+    await handleConnect(new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(again.state)}`, { headers: { cookie: again.cookie } }), d);
+    const grant = (await satchel.storage.getManifest())?.grants.find((g) => g.agent === "muse");
+    expect(grant?.write).toEqual(expect.arrayContaining(["preference", "memory", "thread", "message"]));
+    const res = await satchel.write({ type: "preference", title: "Oat milk" }, { agent: "muse" });
+    expect(res.status).toBe("written");
+    if (res.status === "written") expect(res.record.status).toBe("suggested");
   });
 
   it("rejects a callback without the matching cookie", async () => {

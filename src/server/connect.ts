@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { auth as googleAuth } from "@googleapis/sheets";
 import type { StorageAdapter } from "../core/adapter.js";
+import type { AgentGrant } from "../core/types.js";
 import { Satchel, USER, ValidationError } from "../core/satchel.js";
 import { GoogleSheetsClient, SheetsAdapter } from "../adapters/sheets.js";
 import { openJson, parseKey, sealCredential, sealJson } from "./credentials.js";
@@ -24,7 +25,11 @@ const TICKET_PREFIX = "jt1_";
 const COOKIE = "satchel_oauth";
 const STATE_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_AGENTS = ["grok", "grok-bot", "muse"];
-const DEFAULT_GRANT = { read: ["preference", "memory", "thread", "message"], write: ["memory", "thread", "message"] } as const;
+/**
+ * What a connected assistant may do. Preferences an agent writes start as
+ * "suggested", and only the user (or evidence) can confirm them.
+ */
+const DEFAULT_GRANT = { read: ["preference", "memory", "thread", "message"], write: ["preference", "memory", "thread", "message"] } as const;
 
 /** What the flows need from one signed-in Google account. Faked in tests. */
 export interface GoogleSession {
@@ -304,9 +309,17 @@ async function setUpPrivate(
   const satchel = new Satchel(google.openSheet(spreadsheetId));
   await satchel.init();
   if (existing && !connect) return { spreadsheetId, connectors: "" };
-  const granted = new Set((await satchel.storage.getManifest())?.grants.map((g) => g.agent) ?? []);
+  // Connecting an agent again tops its grant up to the defaults, keeping anything extra it already had.
+  const grants = (await satchel.storage.getManifest())?.grants ?? [];
   for (const agent of agents) {
-    if (!granted.has(agent)) await satchel.grant({ agent, read: [...DEFAULT_GRANT.read], write: [...DEFAULT_GRANT.write] });
+    const prev = grants.find((g) => g.agent === agent);
+    const union = (a: readonly string[], b: readonly string[] = []) => [...new Set([...b, ...a])];
+    await satchel.grant({
+      ...prev,
+      agent,
+      read: union(DEFAULT_GRANT.read, prev?.read) as AgentGrant["read"],
+      write: union(DEFAULT_GRANT.write, prev?.write) as AgentGrant["write"],
+    });
   }
   if (!existing) {
     await satchel.write(
