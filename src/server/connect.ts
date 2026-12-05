@@ -1,11 +1,11 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { auth as googleAuth } from "@googleapis/sheets";
-import type { StorageAdapter } from "../core/adapter.js";
+import { VersionConflictError, type StorageAdapter } from "../core/adapter.js";
 import { captureFacts, isCaptureSuggestion, quoteFromBody, reviewSuggestions, textLooksPrivate } from "../core/capture.js";
 import { AccessDeniedError, Satchel, USER, ValidationError } from "../core/satchel.js";
 import { GoogleSheetsClient, SheetsAdapter } from "../adapters/sheets.js";
 import { handoffText } from "../core/handoff.js";
-import type { AgentGrant, ThreadRecord } from "../core/types.js";
+import type { AgentGrant, ContextRecord, ThreadRecord } from "../core/types.js";
 import { openJson, openTarget, parseKeys, sealCredential, sealJson, type KeyRing } from "./credentials.js";
 import { createSpace, joinSpace, leaveSpace } from "./spaces.js";
 import { agentId, agentName, agentPicker, esc, field, guideForGrant, listNames, page } from "./setup.js";
@@ -557,9 +557,10 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
     );
   }
   const satchel = new Satchel(google.openSheet(session.spreadsheetId));
-  const [manifest, allRecords, log, openConflicts] = await Promise.all([
+  const [manifest, allRecords, retired, log, openConflicts] = await Promise.all([
     satchel.manifest(),
     satchel.list(USER).catch(() => []),
+    satchel.list(USER, undefined, { include: "retired" }).catch(() => []),
     satchel.storage.readLog().catch(() => []),
     satchel.conflicts().catch(() => []),
   ]);
@@ -815,6 +816,45 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
         </div>`
       : `<p class="muted">Nothing saved yet. Tell a connected assistant something about your preferences or current plans.</p>`;
 
+  const byId = new Map<string, ContextRecord>();
+  for (const r of [...allRecords, ...retired]) byId.set(r.id, r);
+  const retiredBy = new Map<string, { agent: string; at: string }>();
+  for (const e of log) {
+    if ((e.action === "supersede" || e.action === "forget") && e.recordId) retiredBy.set(e.recordId, { agent: e.agent, at: e.at });
+  }
+  const retiredRows = [...retired].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 20);
+  const historyHtml = retiredRows.length
+    ? `<div class="card">${retiredRows
+        .map((r) => {
+          const who = retiredBy.get(r.id);
+          const replaced = r.supersededBy ? byId.get(r.supersededBy) : undefined;
+          const label = r.forgottenAt ? "Forgotten" : "Superseded";
+          const detail = [
+            who ? `by ${who.agent}` : "",
+            who ? relativeTime(who.at) : relativeTime(r.updatedAt),
+            r.sensitivity === "private" ? "private" : "",
+            replaced ? `replaced by “${replaced.title}”` : r.supersededBy ? `replaced by ${r.supersededBy}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return `<div class="space-row">
+            <div>
+              <strong>${esc(r.title)}</strong>
+              <span class="badge">${label}</span>
+              <div class="small">${esc(detail)}</div>
+              ${r.body && r.body.trim() && r.body.trim() !== r.title ? `<div class="small">${esc(r.body.trim().slice(0, 140))}</div>` : ""}
+            </div>
+            <form method="post" action="/api/connect/manage" style="margin:0">
+              <input type="hidden" name="action" value="restore">
+              <input type="hidden" name="recordId" value="${esc(r.id)}">
+              <input type="hidden" name="version" value="${r.version}">
+              <button class="secondary" style="padding:4px 10px;font-size:13px">Restore</button>
+            </form>
+          </div>`;
+        })
+        .join("")}${retired.length > retiredRows.length ? `<p class="small">And ${retired.length - retiredRows.length} more in your sheet.</p>` : ""}</div>`
+    : `<p class="muted">Nothing superseded or forgotten. When an assistant replaces a fact, or forgets one, it shows up here and you can restore it.</p>`;
+
   return html(
     `<h1>Your Satchel</h1>
      <p class="lede">Everything your assistants share lives in <a href="${sheetUrl}" target="_blank" rel="noopener">your Satchel storage</a>, in your own Google Drive.</p>
@@ -831,6 +871,9 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
      <p class="small"><a href="/api/connect/space">Create a shared space</a> · <a href="/api/connect/join">Join with an invite link</a></p>
      <h2>Active context</h2>
      ${contextHtml}
+     <h2>No longer current</h2>
+     <p class="small">Superseded and forgotten records stay in your storage. Assistants don't see them. Restore one if you still want it.</p>
+     ${historyHtml}
      <h2>Recent activity</h2>
      ${activityHtml}
      <h2>Add an assistant</h2>
@@ -938,6 +981,19 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
     }
     return back();
   }
+  if (action === "restore") {
+    const recordId = String(form.get("recordId") ?? "");
+    const ver = Number(form.get("version") ?? "0");
+    try {
+      const result = await satchel.restore(recordId, { agent: USER, ifVersion: ver });
+      const again = result.status === "replayed" ? "Already restored" : "Restored";
+      return back({ ok: `${again} "${result.record.title}". Assistants can see it again.` });
+    } catch (err) {
+      if (err instanceof ValidationError) return back({ notice: err.message });
+      if (err instanceof VersionConflictError) return back({ notice: "That record changed. Refresh and try again." });
+      throw err;
+    }
+  }
   if (action === "review-suggestions") {
     const decision = String(form.get("decision") ?? "");
     if (decision !== "confirm" && decision !== "dismiss") return back();
@@ -958,19 +1014,25 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
       return back({ notice: "Nothing earlier to undo for that record." });
     }
     const r = prev.record;
-    await satchel.write(
-      {
-        id: r.id,
-        type: r.type,
-        title: r.title,
-        body: r.body,
-        status: r.status,
-        sensitivity: r.sensitivity,
-        ...(r.type === "memory" ? { kind: r.kind } : {}),
-        ...(r.type === "thread" ? { decided: r.decided, open: r.open, next: r.next, assignee: r.assignee, citations: r.citations ?? {} } : {}),
-      },
-      { agent: USER, ifVersion: current.version, confirmedBy: r.status === "confirmed" ? "user" : undefined },
-    );
+    try {
+      await satchel.write(
+        {
+          id: r.id,
+          type: r.type,
+          title: r.title,
+          body: r.body,
+          status: r.status,
+          sensitivity: r.sensitivity,
+          ...(r.type === "memory" ? { kind: r.kind } : {}),
+          ...(r.type === "thread" ? { decided: r.decided, open: r.open, next: r.next, assignee: r.assignee, citations: r.citations ?? {} } : {}),
+        },
+        { agent: USER, ifVersion: current.version, confirmedBy: r.status === "confirmed" ? "user" : undefined },
+      );
+    } catch (err) {
+      if (err instanceof ValidationError) return back({ notice: err.message });
+      if (err instanceof VersionConflictError) return back({ notice: "That record changed. Refresh and try again." });
+      throw err;
+    }
     return back({ ok: `Undid change on "${r.title}" (restored v${prev.version}).` });
   }
   const agent = agentId(String(form.get("agent") ?? "")) ?? "";

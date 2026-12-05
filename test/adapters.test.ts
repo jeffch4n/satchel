@@ -86,6 +86,26 @@ describe("Google Sheets adapter", () => {
     expect(tries).toBe(1);
   });
 
+  it("reads a row written before history columns existed, and adds the columns on the next edit", async () => {
+    const client = new FakeSheetsClient();
+    const s = new Satchel(new SheetsAdapter(client));
+    await s.init();
+    const created = await s.write({ type: "preference", title: "Aisle seat" }, { agent: USER });
+    if (created.status !== "written") throw new Error("not written");
+    const rows = client.data.get("Preferences")!;
+    const hashAt = rows[0].indexOf("row_hash");
+    rows[0] = rows[0].slice(0, hashAt + 1);
+    rows[1] = rows[1].slice(0, hashAt + 1);
+
+    const again = new Satchel(new SheetsAdapter(client));
+    expect(await again.get(USER, created.record.id)).toMatchObject({ title: "Aisle seat" });
+    expect(await again.get(USER, created.record.id)).not.toHaveProperty("supersededBy");
+    await again.write({ id: created.record.id, type: "preference", body: "Always" }, { agent: USER, ifVersion: 1 });
+    expect(client.data.get("Preferences")![0]).toContain("superseded_by");
+    expect(client.data.get("Preferences")![0]).toContain("forgotten_at");
+    expect((await again.get(USER, created.record.id))?.body).toBe("Always");
+  });
+
   it("adds the Messages tab to a sheet made before messages existed", async () => {
     const client = new FakeSheetsClient();
     const s = new Satchel(new SheetsAdapter(client));
@@ -109,9 +129,11 @@ describe("Google Sheets adapter", () => {
 
     const rows = client.data.get("Threads")!;
     const plainRow = rows[1];
-    // id … updated_at, decided, still_open, next, assignee, row_hash. Citations do not add a column.
-    expect(plainRow).toHaveLength(16);
+    // id … updated_at, decided, still_open, next, assignee, row_hash, then four empty history cells.
+    // Citations do not add a column; they are written into the decided cell.
+    expect(plainRow).toHaveLength(20);
     expect(plainRow[11]).toBe("Apr 3 to 12");
+    expect(plainRow.slice(16)).toEqual(["", "", "", ""]);
 
     // A cell written by an older Satchel: plain text, same columns.
     const planted = [...plainRow];
@@ -128,7 +150,7 @@ describe("Google Sheets adapter", () => {
     );
     expect(cited.status).toBe("written");
     const citedRow = client.data.get("Threads")!.find((r) => r[0] === plain.record.id)!;
-    expect(citedRow).toHaveLength(16);
+    expect(citedRow).toHaveLength(20);
     expect(citedRow[11]).toBe(`Apr 3 to 12 [[src:${mem.record.id}]]`);
     expect(citedRow[15]).not.toBe(plainRow[15]);
     expect(await s.storage.get(plain.record.id)).toMatchObject({

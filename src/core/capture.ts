@@ -1,5 +1,5 @@
 import { AccessDeniedError, Satchel, USER, ValidationError } from "./satchel.js";
-import type { ContextRecord, MemoryKind, RecordType, Sensitivity } from "./types.js";
+import { isCurrent, type ContextRecord, type MemoryKind, type RecordType, type Sensitivity } from "./types.js";
 
 /**
  * Turn a chunk of conversation or notes into a few atomic records.
@@ -158,7 +158,7 @@ export async function captureFacts(
 
   const { facts, via } = await runExtractor(text, opts);
   const shared = (await satchel.manifest()).space?.kind === "shared";
-  const existing = (await satchel.storage.list()).filter((record) => record.type !== "message");
+  const existing = (await satchel.storage.list()).filter((record) => record.type !== "message" && isCurrent(record));
   const items: CaptureItem[] = [];
   const batchKey = (opts.idempotencyKey ?? "").slice(0, 200);
 
@@ -255,7 +255,7 @@ export async function reviewSuggestions(
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const record = await satchel.storage.get(id);
-    if (!record || !isCaptureSuggestion(record)) {
+    if (!record || !isCaptureSuggestion(record) || !isCurrent(record)) {
       skipped.push({ id, reason: "not an open suggestion" });
       continue;
     }
