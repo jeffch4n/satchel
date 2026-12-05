@@ -20,6 +20,17 @@ export interface AgentCredential {
   iat: string;
   /** Key id; must match the grant's tokenId when the grant has one. */
   kid?: string;
+  /**
+   * Unix seconds when this access token stops working. Omitted on pasted
+   * `sat1_` keys, which stay valid until the user replaces or disconnects them.
+   */
+  exp?: number;
+  /**
+   * Canonical MCP resource (`https://host/api/mcp`) this access token was
+   * issued for. Omitted on pasted keys, which are accepted on this server
+   * without an audience.
+   */
+  aud?: string;
 }
 
 /** A single 32-byte key or a key ring (primary first, previous keys for rotation). */
@@ -147,4 +158,29 @@ export function credentialProblem(cred: AgentCredential, manifest: Manifest | nu
     return `This key for "${cred.agent}" was replaced. Copy the new one from your Satchel page.`;
   }
   return null;
+}
+
+/**
+ * Why an opened access token can't be used, before the manifest is consulted.
+ * `expired` and `audience` are OAuth failures. A pasted key has neither `exp`
+ * nor `aud`, so it skips both checks.
+ */
+export function accessProblem(cred: AgentCredential, origins: string[], now = Date.now()): "expired" | "audience" | null {
+  if (typeof cred.exp === "number" && Number.isFinite(cred.exp) && cred.exp * 1000 <= now) return "expired";
+  if (cred.aud === undefined) return null;
+  if (typeof cred.aud !== "string" || !audienceMatches(cred.aud, origins)) return "audience";
+  return null;
+}
+
+/** True when `aud` is this server's MCP resource on one of `origins`. */
+function audienceMatches(aud: string, origins: string[]): boolean {
+  let url: URL;
+  try {
+    url = new URL(aud);
+  } catch {
+    return false;
+  }
+  if (url.search || url.hash || url.username || url.password) return false;
+  if (url.pathname.replace(/\/$/, "") !== "/api/mcp") return false;
+  return origins.includes(url.origin);
 }

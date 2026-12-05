@@ -1,8 +1,10 @@
+import { captureFacts, captureSummary } from "../core/capture.js";
 import { ALL_AGENTS, Satchel, ValidationError, AccessDeniedError } from "../core/satchel.js";
 import type { MessageRecord } from "../core/types.js";
-import { busy, credentialFrom, type HandlerDeps } from "../server/handler.js";
+import { bearerChallenge, busy, credentialFrom, publicOrigin, redactSecrets, tokenOrigins, type HandlerDeps } from "../server/handler.js";
 import { StorageBusyError } from "../adapters/sheets.js";
-import { credentialProblem, InvalidCredentialError, openCredential } from "../server/credentials.js";
+import { accessProblem, credentialProblem, InvalidCredentialError, openCredential } from "../server/credentials.js";
+import { followMove } from "../server/move.js";
 import {
   contextOf,
   parseState,
@@ -87,6 +89,8 @@ const METHODS: Record<string, string> = {
   "tasks/pushNotificationConfig/delete": "pushDelete",
   GetExtendedAgentCard: "card",
   "agent/getAuthenticatedExtendedCard": "card",
+  // Satchel extension, same name for 1.0 and 0.3. Not an A2A task.
+  "satchel/capture": "capture",
 };
 
 const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
@@ -106,14 +110,18 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
     });
   }
   const token = credentialFrom(req);
-  if (!token) return unauthorized("Missing Satchel credential");
+  const deny = (message: string, error?: "invalid_token") => unauthorized(req, deps, message, error);
+  if (!token) return deny("Missing Satchel credential");
   let cred;
   try {
     cred = openCredential(token, deps.key);
   } catch (err) {
-    if (err instanceof InvalidCredentialError) return unauthorized(err.message);
+    if (err instanceof InvalidCredentialError) return deny(err.message, "invalid_token");
     throw err;
   }
+  const blocked = accessProblem(cred, tokenOrigins(req, deps.baseUrl));
+  if (blocked === "expired") return deny("Access token expired", "invalid_token");
+  if (blocked === "audience") return deny("Token was not issued for this server", "invalid_token");
 
   let body: { jsonrpc?: string; id?: Id; method?: unknown; params?: unknown };
   try {
@@ -127,14 +135,16 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
   }
 
   let v: A2AVersion | undefined;
-  const storage = await deps.openStorage(cred.storage);
+  let storage = await deps.openStorage(cred.storage);
   try {
     v = versionOf(req, body.method);
     const op = METHODS[body.method];
     if (!op) throw new RpcError(E.methodNotFound, "Method not found");
+    const followed = await followMove(storage, { key: deps.key, open: deps.openStorage });
+    storage = followed.storage;
     const satchel = new Satchel(storage.adapter);
-    const problem = credentialProblem(cred, await satchel.storage.getManifest());
-    if (problem) return unauthorized(problem);
+    const problem = credentialProblem(cred, followed.manifest);
+    if (problem) return deny(problem, "invalid_token");
     const wake: WakeDeps = { key: deps.key, fetch: deps.fetch, resolve: deps.resolve };
     const result = await run(op, obj(body.params) ?? {}, { satchel, agent: cred.agent, v, wake });
     return rpc(id, { result }, v);
@@ -143,17 +153,24 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
     if (err instanceof RpcError) return rpc(id, { error: { code: err.code, message: err.message } }, v);
     if (err instanceof ValidationError) return rpc(id, { error: { code: E.invalidParams, message: err.message } }, v);
     if (err instanceof AccessDeniedError) return rpc(id, { error: { code: E.invalidParams, message: err.message } }, v);
-    console.error("A2A request failed", err);
+    console.error("[satchel/a2a]", redactSecrets((err as Error)?.message ?? "Internal error"));
     return rpc(id, { error: { code: E.internal, message: "Internal error" } }, v);
   } finally {
     await storage.close?.();
   }
 }
 
-const unauthorized = (message: string) =>
+const unauthorized = (req: Request, deps: HandlerDeps, message: string, error?: string) =>
   new Response(JSON.stringify({ error: message }), {
     status: 401,
-    headers: { "content-type": "application/json", "www-authenticate": "Bearer" },
+    headers: {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "www-authenticate": bearerChallenge(
+        publicOrigin(req, deps.baseUrl),
+        error ? { error, description: message } : undefined,
+      ),
+    },
   });
 
 interface Ctx {
@@ -181,6 +198,8 @@ async function run(op: string, p: Params, ctx: Ctx): Promise<unknown> {
       throw new RpcError(E.unsupported, "Satchel doesn't stream. Use SendMessage, and register a push notification config to be woken");
     case "card":
       throw new RpcError(E.noExtendedCard, "Satchel has no extended Agent Card");
+    case "capture":
+      return captureOp(p, ctx);
     case "pushSet":
       return pushSet(p, ctx);
     case "pushGet": {
@@ -261,6 +280,17 @@ async function send(p: Params, ctx: Ctx): Promise<unknown> {
     delivery: report ? { ...report, note: describeDelivery(record, report) } : { replayed: true },
   };
   return ctx.v === "0.3" ? task : { task };
+}
+
+/**
+ * satchel/capture: save suggested records from a chunk of text in the user's
+ * private Satchel. Shared spaces are reached through MCP. Nothing is confirmed.
+ */
+async function captureOp(p: Params, ctx: Ctx): Promise<unknown> {
+  const text = str(p.text);
+  if (!text) throw new RpcError(E.invalidParams, "text is required");
+  const result = await captureFacts(ctx.satchel, { text }, { agent: ctx.agent, idempotencyKey: str(p.idempotencyKey) });
+  return captureSummary(result);
 }
 
 /** A task is a message the caller sent or received, plus the replies to it. */

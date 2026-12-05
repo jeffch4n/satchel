@@ -1,7 +1,10 @@
 import { monotonicFactory } from "ulid";
-import { VersionConflictError, type StorageAdapter } from "./adapter.js";
+import { VersionConflictError, type RecordWrite, type StorageAdapter } from "./adapter.js";
+import { keywordSearch, normalizeScores, type RecallHit } from "./recall.js";
 import {
   FORMAT_VERSION,
+  RECORD_TYPES,
+  isCurrent,
   type AgentGrant,
   type ContextRecord,
   type LogEvent,
@@ -43,6 +46,16 @@ export const ROLE_GRANTS: Record<MemberRole, { read: RecordType[]; write: Record
 export const memberOf = (agent: string): string | undefined =>
   agent.includes("/") ? agent.slice(0, agent.indexOf("/")) : undefined;
 
+/** How many records one decided item may cite. */
+export const MAX_CITATIONS = 8;
+const SOURCE_ID = /^[A-Za-z0-9_-]{1,80}$/;
+
+/** satchel_recall defaults, and the most one call will return. */
+export const RECALL_DEFAULT_LIMIT = 8;
+export const RECALL_MAX_LIMIT = 25;
+/** Extra matches fetched so grant and inbox filtering still fills `limit`. */
+const RECALL_WINDOW = 50;
+
 export const MESSAGE_DEFAULT_DAYS = 30;
 export const MESSAGE_MAX_DAYS = 90;
 /** Expired messages stay this long (hidden) before Satchel removes them. */
@@ -61,6 +74,9 @@ export interface MessageInput {
   expiresInDays?: number;
 }
 
+/** A decided line, or the same line with the records it rests on. */
+export type DecidedInput = string | { text: string; sources?: string[] };
+
 /** Fields a writer may set. Omitted fields keep their stored value. */
 export interface RecordInput {
   id?: string;
@@ -72,17 +88,33 @@ export interface RecordInput {
   sourceUrl?: string;
   observedAt?: string;
   kind?: MemoryKind;
-  decided?: string[];
+  decided?: DecidedInput[];
   open?: string[];
   /** Threads only: append items to decided without replacing the whole list. */
-  addDecided?: string[];
+  addDecided?: DecidedInput[];
   /** Threads only: append items to open without replacing the whole list. */
   addOpen?: string[];
   /** Threads only: remove matching items from open. */
   removeOpen?: string[];
+  /**
+   * Threads only: set the records a decided item rests on. `item` is the
+   * exact decided text, including one added in this same write. An empty
+   * `sources` list clears the citation.
+   */
+  cite?: { item: string; sources: string[] }[];
+  /**
+   * Threads only: replace the whole citation map. Used when restoring a
+   * stored thread. Omit this to keep citations for decided items that remain.
+   */
+  citations?: Record<string, string[]>;
   next?: string;
   /** Threads in a shared space: a memberId or member name who owns the next step. */
   assignee?: string;
+  /**
+   * Current records this write replaces. Each needs the version the writer
+   * read. They stay stored as history and drop out of current reads.
+   */
+  supersedes?: { id: string; ifVersion: number }[];
 }
 
 export interface WriteOptions {
@@ -101,7 +133,35 @@ export interface WriteOptions {
 
 export type WriteResult =
   | { status: "written" | "replayed"; record: ContextRecord }
-  | { status: "conflict"; current: ContextRecord | null; proposed: ContextRecord };
+  | {
+      status: "conflict";
+      current: ContextRecord | null;
+      proposed: ContextRecord;
+      /** The record whose version didn't match. The proposed record when it's that one. */
+      conflictOn?: string;
+    };
+
+/** How many records one forget may preview or change. A wider match must name ids. */
+export const FORGET_LIMIT = 50;
+
+export interface ForgetMatch {
+  id: string;
+  type: RecordType;
+  title: string;
+  version: number;
+  /** Body, shortened so a preview stays readable. */
+  body: string;
+}
+
+export interface ForgetResult {
+  status: "preview" | "forgotten" | "replayed" | "conflict";
+  matches: ForgetMatch[];
+  skipped: { id: string; reason: string }[];
+  /** A text match found more than FORGET_LIMIT. Confirm with ids from the preview. */
+  truncated?: boolean;
+  message?: string;
+  current?: ContextRecord | null;
+}
 
 export class AccessDeniedError extends Error {
   constructor(agent: string, action: "read" | "write", type: RecordType) {
@@ -168,29 +228,83 @@ export class Satchel {
   }
 
   /**
-   * Records an agent may see: only granted types, never private records.
-   * The user sees everything.
+   * Records an agent may see: only granted types, never private records, and
+   * by default only current ones. Superseded and forgotten records stay stored;
+   * pass `include: "retired"` or `"all"` to read them. The user sees everything
+   * they're allowed to by that filter.
    */
-  async list(agent: string, type?: RecordType): Promise<ContextRecord[]> {
+  async list(
+    agent: string,
+    type?: RecordType,
+    opts?: { include?: "current" | "retired" | "all" },
+  ): Promise<ContextRecord[]> {
+    const include = opts?.include ?? "current";
     const records = await this.storage.list(type);
-    if (agent === USER) return records;
+    const filtered = records.filter((r) => (include === "all" ? true : include === "retired" ? !isCurrent(r) : isCurrent(r)));
+    if (agent === USER) return filtered;
     const grant = await this.grantFor(agent);
-    const at = this.clock();
-    return records.filter(
-      (r) =>
-        grant?.read.includes(r.type) &&
-        r.sensitivity !== "private" &&
-        (r.type !== "message" || (canSee(r, agent) && !expired(r, at))),
-    );
+    if (!grant) return [];
+    const visible = this.visibleRecords(agent, filtered, grant);
+    return this.redactCitations(agent, visible, grant, type);
   }
 
-  async get(agent: string, id: string): Promise<ContextRecord | null> {
+  /**
+   * Records most relevant to `query`, best match first. Not the whole store:
+   * the handoff carries the standing profile, and this is the lookup.
+   * Postgres ranks with full-text search; every other adapter uses a keyword
+   * match. The reader sees only granted types, never private records, and
+   * only messages addressed to them that haven't expired, and never a
+   * superseded or forgotten record — the same rules as list().
+   */
+  async recall(
+    agent: string,
+    query: string,
+    opts: { limit?: number; types?: RecordType[] } = {},
+  ): Promise<RecallHit[]> {
+    const q = query.trim();
+    if (!q) throw new ValidationError("Say what to look up");
+    if (q.length > 500) throw new ValidationError("Keep the lookup under 500 characters");
+    const requested = typeof opts.limit === "number" && Number.isFinite(opts.limit) ? opts.limit : RECALL_DEFAULT_LIMIT;
+    const limit = Math.min(Math.max(Math.floor(requested), 1), RECALL_MAX_LIMIT);
+
+    let types = opts.types?.length ? [...opts.types] : undefined;
+    let skipSensitivity: Sensitivity | undefined;
+    if (agent !== USER) {
+      const grant = await this.grantFor(agent);
+      if (!grant) return [];
+      types = (types ?? [...RECORD_TYPES]).filter((t) => grant.read.includes(t));
+      if (!types.length) return [];
+      skipSensitivity = "private";
+    }
+
+    const window = Math.min(Math.max(limit * 5, limit), RECALL_WINDOW);
+    const searchOpts = { limit: window, types, skipSensitivity };
+    const hits = this.storage.search
+      ? await this.storage.search(q, searchOpts)
+      : keywordSearch((await this.storage.list()).filter(isCurrent), q, searchOpts);
+    const at = this.clock();
+    const visible = hits.filter((hit) => {
+      const record = hit.record;
+      if (!isCurrent(record)) return false;
+      if (types && !types.includes(record.type)) return false;
+      if (skipSensitivity && record.sensitivity === skipSensitivity) return false;
+      if (record.type === "message" && agent !== USER && (!canSee(record, agent) || expired(record, at))) return false;
+      return hit.score > 0;
+    });
+    return normalizeScores(visible.slice(0, limit));
+  }
+
+  async get(agent: string, id: string, opts?: { history?: boolean }): Promise<ContextRecord | null> {
     const record = await this.storage.get(id);
-    if (!record || agent === USER) return record;
+    if (!record) return null;
+    if (!opts?.history && !isCurrent(record)) return null;
+    if (agent === USER) return record;
     const grant = await this.grantFor(agent);
     if (!grant?.read.includes(record.type) || record.sensitivity === "private") return null;
     if (record.type === "message" && !canSee(record, agent)) return null;
-    return record;
+    if (record.type !== "thread" || !record.citations) return record;
+    const ids = new Set(this.visibleRecords(agent, (await this.storage.list()).filter(isCurrent), grant).map((r) => r.id));
+    return redactRecord(record, ids);
   }
 
   /**
@@ -242,11 +356,27 @@ export class Satchel {
         "Only a user statement or evidence can confirm a record; pass confirmedBy",
       );
     }
+    if (attachesSources(input) && input.type !== "thread") {
+      throw new ValidationError("Citations belong on a thread's decided items");
+    }
+    const attached = attachedSourceIds(input);
+    if (attached.length) await this.assertCiteable(opts.agent, attached);
+
+    if (existing && opts.ifVersion === existing.version && !isCurrent(existing)) {
+      throw new ValidationError(retiredMessage(existing));
+    }
 
     const proposed = this.merge(existing, input, opts.agent);
+    const targets = await this.supersedeTargets(input.supersedes, opts.agent, proposed.id);
+    if (targets.length) {
+      const ids = [...(proposed.supersedes ?? [])];
+      for (const t of targets) if (!ids.includes(t.id)) ids.push(t.id);
+      proposed.supersedes = ids;
+    }
     const ifVersion = existing ? opts.ifVersion! : (opts.ifVersion ?? 0);
+    const at = proposed.updatedAt;
     const event: LogEvent = {
-      at: proposed.updatedAt,
+      at,
       action: existing ? "update" : "create",
       recordId: proposed.id,
       recordType: proposed.type,
@@ -255,15 +385,37 @@ export class Satchel {
       idempotencyKey,
       record: proposed,
     };
+    const writes: RecordWrite[] = [{ record: proposed, ifVersion, event }];
+    for (const t of targets) {
+      const retired: ContextRecord = { ...t.record, supersededBy: proposed.id, version: t.record.version + 1, updatedAt: at };
+      writes.push({
+        record: retired,
+        ifVersion: t.ifVersion,
+        event: {
+          at,
+          action: "supersede",
+          recordId: t.id,
+          recordType: t.record.type,
+          agent: opts.agent,
+          version: retired.version,
+          idempotencyKey: `${idempotencyKey}:supersede:${t.id}`,
+          record: retired,
+        },
+      });
+    }
 
     try {
-      const { record, replayed } = await this.storage.put(proposed, ifVersion, event);
-      return { status: replayed ? "replayed" : "written", record };
+      const { replayed } = await this.storage.apply(writes);
+      if (replayed) {
+        const logged = (await this.storage.readLog()).find((e) => e.idempotencyKey === idempotencyKey && e.record);
+        return { status: "replayed", record: logged?.record ?? proposed };
+      }
+      return { status: "written", record: proposed };
     } catch (err) {
       if (!(err instanceof VersionConflictError)) throw err;
       // 3-way CRDT-lite auto-merge for collaborative threads: if both sides
       // touched disjoint fields or appended distinct list items, merge cleanly.
-      if (ifVersion > 0 && proposed.type === "thread" && err.current?.type === "thread") {
+      if (err.recordId === proposed.id && ifVersion > 0 && proposed.type === "thread" && err.current?.type === "thread") {
         const merged = await this.tryMergeThread(ifVersion, err.current, proposed, opts.agent);
         if (merged) {
           try {
@@ -272,19 +424,180 @@ export class Satchel {
             return { status: replayed ? "replayed" : "written", record };
           } catch (retryErr) {
             if (!(retryErr instanceof VersionConflictError)) throw retryErr;
-            // Fell into another concurrent race; fall through to standard conflict logging.
           }
         }
       }
-      // Keep both versions: the stored one stays, the proposal goes to the log.
-      await this.storage.appendLog({
-        ...event,
-        action: "conflict",
-        version: err.current?.version ?? 0,
-        idempotencyKey: `${idempotencyKey}:conflict`,
-      });
-      return { status: "conflict", current: err.current, proposed };
+      // A stale write of this record is kept for the user to resolve. A stale
+      // version on a record being replaced writes nothing and isn't a second copy.
+      if (err.recordId === proposed.id) {
+        await this.storage.appendLog({
+          ...event,
+          action: "conflict",
+          version: err.current?.version ?? 0,
+          idempotencyKey: `${idempotencyKey}:conflict`,
+        });
+      }
+      return { status: "conflict", current: err.current, proposed, conflictOn: err.recordId };
     }
+  }
+
+  /**
+   * Hide records without erasing them. With `confirm` omitted or false, this
+   * only lists what would be forgotten. Pass `confirm: true` to soft-delete
+   * that set: the records stay stored, the log records who forgot them, and
+   * current reads skip them. Messages are left to their own expiry.
+   *
+   * Match by id, by a case-insensitive title or body substring, or both.
+   * An agent only sees records it can read, and can only forget ones it can write.
+   * Private records are invisible to agents. A shared space is its own store,
+   * so a forget here cannot reach another space.
+   */
+  async forget(
+    input: { ids?: string[]; query?: string; type?: RecordType },
+    opts: {
+      agent: string;
+      confirm?: boolean;
+      idempotencyKey?: string;
+      /** Versions from a preview. If one no longer matches, nothing is forgotten. */
+      expected?: { id: string; ifVersion: number }[];
+    } = { agent: USER },
+  ): Promise<ForgetResult> {
+    const ids = [...new Set((input.ids ?? []).map((id) => id.trim()).filter(Boolean))];
+    const query = input.query?.trim().toLowerCase() ?? "";
+    if (!ids.length && !query) throw new ValidationError("Say which records to forget: an id, or text from the title or body");
+    if (input.type === "message") throw new ValidationError("Messages aren't forgotten this way");
+    if (ids.length > FORGET_LIMIT) throw new ValidationError(`Forget at most ${FORGET_LIMIT} records at a time`);
+
+    const skipped: { id: string; reason: string }[] = [];
+    let matches: ContextRecord[] = [];
+    if (ids.length) {
+      for (const id of ids) {
+        const record = await this.storage.get(id);
+        const reason = await this.forgetSkip(opts.agent, record, id, input.type, query);
+        if (reason) skipped.push({ id, reason });
+        else if (record) matches.push(record);
+      }
+    } else {
+      for (const record of await this.storage.list(input.type)) {
+        if (await this.forgetSkip(opts.agent, record, record.id, input.type, query)) continue;
+        matches.push(record);
+      }
+    }
+    matches.sort((a, b) => a.id.localeCompare(b.id));
+    const truncated = !ids.length && matches.length > FORGET_LIMIT;
+    if (truncated) matches = matches.slice(0, FORGET_LIMIT);
+
+    if (!opts.confirm) return { status: "preview", matches: matches.map(forgetMatch), skipped, truncated };
+    if (truncated) {
+      throw new ValidationError(
+        `That matches more than ${FORGET_LIMIT} records. Preview, then confirm the ids you want forgotten.`,
+      );
+    }
+    if (opts.idempotencyKey && !matches.length) {
+      const replayed = await this.replayedForget(opts.idempotencyKey);
+      if (replayed) return { status: "replayed", matches: replayed, skipped };
+    }
+    if (!matches.length) return { status: "forgotten", matches: [], skipped };
+
+    const expected = new Map((opts.expected ?? []).map((e) => [e.id, e.ifVersion]));
+    for (const record of matches) {
+      const want = expected.get(record.id);
+      if (want !== undefined && want !== record.version) {
+        return {
+          status: "conflict",
+          matches: [],
+          skipped,
+          message: `Record ${record.id} changed since the preview. Nothing was forgotten.`,
+          current: record,
+        };
+      }
+    }
+
+    const idempotencyKey = opts.idempotencyKey ?? ulid();
+    const at = this.clock();
+    const writes: RecordWrite[] = matches.map((record, i) => {
+      const next: ContextRecord = {
+        ...record,
+        forgottenAt: at,
+        forgottenBy: opts.agent,
+        version: record.version + 1,
+        updatedAt: at,
+      };
+      return {
+        record: next,
+        ifVersion: record.version,
+        event: {
+          at,
+          action: "forget",
+          recordId: record.id,
+          recordType: record.type,
+          agent: opts.agent,
+          version: next.version,
+          idempotencyKey: i === 0 ? idempotencyKey : `${idempotencyKey}:forget:${record.id}`,
+          record: next,
+        },
+      };
+    });
+    try {
+      const { replayed } = await this.storage.apply(writes);
+      if (replayed) {
+        const again = await this.replayedForget(idempotencyKey);
+        return { status: "replayed", matches: again ?? writes.map((w) => forgetMatch(w.record)), skipped };
+      }
+      return { status: "forgotten", matches: writes.map((w) => forgetMatch(w.record)), skipped };
+    } catch (err) {
+      if (!(err instanceof VersionConflictError)) throw err;
+      return {
+        status: "conflict",
+        matches: [],
+        skipped,
+        message: `Record ${err.recordId} changed. Nothing was forgotten.`,
+        current: err.current,
+      };
+    }
+  }
+
+  /**
+   * Make a superseded or forgotten record current again. One record, one
+   * version check. The newer record keeps its note that it once replaced this
+   * one; both can be current after a restore.
+   */
+  async restore(
+    id: string,
+    opts: { agent: string; ifVersion: number; idempotencyKey?: string },
+  ): Promise<{ status: "restored" | "replayed"; record: ContextRecord }> {
+    const existing = await this.storage.get(id);
+    if (!existing || !(await this.canRead(opts.agent, existing))) throw new ValidationError(`No record ${id}`);
+    if (existing.type === "message") throw new ValidationError("Messages aren't restored this way");
+    if (!(await this.canWrite(opts.agent, existing.type))) throw new AccessDeniedError(opts.agent, "write", existing.type);
+    if (isCurrent(existing)) throw new ValidationError(`Record ${id} is already current`);
+    const at = this.clock();
+    const next: ContextRecord = { ...existing, version: existing.version + 1, updatedAt: at };
+    delete next.supersededBy;
+    delete next.forgottenAt;
+    delete next.forgottenBy;
+    const idempotencyKey = opts.idempotencyKey ?? ulid();
+    const { replayed } = await this.storage.apply([
+      {
+        record: next,
+        ifVersion: opts.ifVersion,
+        event: {
+          at,
+          action: "restore",
+          recordId: id,
+          recordType: existing.type,
+          agent: opts.agent,
+          version: next.version,
+          idempotencyKey,
+          record: next,
+        },
+      },
+    ]);
+    if (replayed) {
+      const logged = (await this.storage.readLog()).find((e) => e.idempotencyKey === idempotencyKey && e.record);
+      return { status: "replayed", record: logged?.record ?? next };
+    }
+    return { status: "restored", record: next };
   }
 
   /** Deleting is always explicit; a write that omits fields never erases them. */
@@ -662,43 +975,6 @@ export class Satchel {
     return this.storage.readLog({ recordId: id });
   }
 
-  /**
-   * Search readable records by keyword/relevance. Uses native backend search
-   * (e.g. Postgres tsvector GIN) when available, otherwise BM25-weighted token scoring.
-   */
-  async search(
-    agent: string,
-    query: string,
-    opts: { type?: RecordType; limit?: number } = {},
-  ): Promise<ContextRecord[]> {
-    const q = query.trim();
-    if (!q) return [];
-    const limit = Math.min(Math.max(opts.limit ?? 10, 1), 50);
-    const grant = agent === USER ? undefined : await this.grantFor(agent);
-    if (agent !== USER && !grant) return [];
-    if (opts.type && grant && !grant.read.includes(opts.type)) return [];
-
-    if (this.storage.search) {
-      const hits = await this.storage.search(q, { type: opts.type, limit: limit * 2 });
-      return hits
-        .filter((r) => agent === USER || (r.sensitivity !== "private" && grant!.read.includes(r.type)))
-        .slice(0, limit);
-    }
-
-    const candidates = await this.list(agent, opts.type);
-    const terms = tokenize(q);
-    if (!terms.length) return [];
-    const qLower = q.toLowerCase();
-    const nowMs = Date.parse(this.clock());
-    const scored: { record: ContextRecord; score: number }[] = [];
-    for (const r of candidates) {
-      const s = scoreRecord(r, terms, qLower, nowMs);
-      if (s > 0) scored.push({ record: r, score: s });
-    }
-    scored.sort((a, b) => b.score - a.score || b.record.updatedAt.localeCompare(a.record.updatedAt));
-    return scored.slice(0, limit).map((x) => x.record);
-  }
-
   /** Attempt a clean 3-way merge of a thread conflict against its base version in the log. */
   private async tryMergeThread(
     baseVersion: number,
@@ -764,6 +1040,7 @@ export class Satchel {
     };
     const observedAt = pick(input.observedAt, existing?.observedAt);
     if (observedAt) Object.assign(base, { observedAt });
+    if (existing?.supersedes?.length) Object.assign(base, { supersedes: [...existing.supersedes] });
     if (!base.title) throw new ValidationError("A record needs a title");
 
     switch (input.type) {
@@ -775,11 +1052,45 @@ export class Satchel {
       }
       case "thread": {
         const prev = existing?.type === "thread" ? existing : undefined;
-        let decided = [...pick(input.decided, prev?.decided ?? [])];
-        for (const item of input.addDecided ?? []) {
-          const t = item.trim();
-          if (t && !decided.includes(t)) decided.push(t);
+        // Sources named on this write replace that item's citations. Items
+        // left as plain text keep whatever they already cited.
+        const specified = new Map<string, string[]>();
+        const takeSources = (text: string, sources: string[] | undefined) => {
+          if (sources === undefined) return;
+          specified.set(text, normalizeSources(sources) ?? []);
+        };
+
+        let decided: string[];
+        if (input.decided !== undefined) {
+          decided = [];
+          for (const item of input.decided) {
+            if (typeof item === "string") {
+              decided.push(item);
+              continue;
+            }
+            const text = item.text.trim();
+            if (!text) continue;
+            if (!decided.includes(text)) decided.push(text);
+            takeSources(text, item.sources);
+          }
+        } else {
+          decided = [...(prev?.decided ?? [])];
         }
+        for (const item of input.addDecided ?? []) {
+          const text = (typeof item === "string" ? item : item.text).trim();
+          if (!text) continue;
+          if (!decided.includes(text)) decided.push(text);
+          if (typeof item !== "string") takeSources(text, item.sources);
+        }
+        for (const c of input.cite ?? []) {
+          const text = c.item.trim();
+          if (!text) continue;
+          if (!decided.includes(text)) {
+            throw new ValidationError(`"${text}" isn't decided yet. Add it with decided or addDecided in the same write.`);
+          }
+          takeSources(text, c.sources ?? []);
+        }
+
         let open = [...pick(input.open, prev?.open ?? [])];
         if (input.removeOpen?.length) {
           const drop = new Set(input.removeOpen.map((s) => s.trim().toLowerCase()));
@@ -789,7 +1100,13 @@ export class Satchel {
           const t = item.trim();
           if (t && !open.includes(t)) open.push(t);
         }
-        const thread: ContextRecord = {
+        const citations: Record<string, string[]> = {};
+        const priorCitations = input.citations !== undefined ? input.citations : (prev?.citations ?? {});
+        for (const text of decided) {
+          const sources = specified.has(text) ? specified.get(text)! : storedIds(priorCitations[text]);
+          if (sources?.length) citations[text] = sources;
+        }
+        const thread: ThreadRecord = {
           ...base,
           type: "thread",
           decided,
@@ -798,10 +1115,143 @@ export class Satchel {
         };
         const assignee = pick(input.assignee, prev?.assignee);
         if (assignee) thread.assignee = assignee;
+        if (Object.keys(citations).length) thread.citations = citations;
         return thread;
       }
       case "message":
         throw new ValidationError("Messages are sent with sendMessage");
+    }
+  }
+
+  private async supersedeTargets(
+    requested: { id: string; ifVersion: number }[] | undefined,
+    agent: string,
+    nextId: string,
+  ): Promise<{ id: string; ifVersion: number; record: ContextRecord }[]> {
+    if (!requested?.length) return [];
+    const seen = new Set<string>();
+    const out: { id: string; ifVersion: number; record: ContextRecord }[] = [];
+    for (const t of requested) {
+      if (!t?.id || seen.has(t.id)) continue;
+      seen.add(t.id);
+      if (t.id === nextId) throw new ValidationError("A record can't replace itself");
+      if (!Number.isInteger(t.ifVersion) || t.ifVersion < 1) {
+        throw new ValidationError(`Replacing ${t.id} needs the version you read`);
+      }
+      const record = await this.storage.get(t.id);
+      if (!record || !(await this.canRead(agent, record))) {
+        throw new ValidationError(`No current record ${t.id} that you can change`);
+      }
+      if (record.type === "message") throw new ValidationError("Messages can't be replaced this way");
+      if (!(await this.canWrite(agent, record.type))) throw new AccessDeniedError(agent, "write", record.type);
+      // Version mismatches are left to apply(), so a retry of the same idempotency key still replays.
+      if (record.version === t.ifVersion && !isCurrent(record)) throw new ValidationError(retiredMessage(record));
+      out.push({ id: t.id, ifVersion: t.ifVersion, record });
+    }
+    if (out.length > 20) throw new ValidationError("A write can replace at most 20 records");
+    return out;
+  }
+
+  /**
+   * Why this record can't be forgotten, or null when it can.
+   * `query` is already trimmed and lowercased; an empty query matches everything.
+   * Suggested records are included: status does not keep a fact current.
+   */
+  private async forgetSkip(
+    agent: string,
+    record: ContextRecord | null,
+    id: string,
+    type: RecordType | undefined,
+    query: string,
+  ): Promise<string | null> {
+    if (!record || !(await this.canRead(agent, record))) return `No current record ${id} that you can change`;
+    if (record.type === "message") return "Messages aren't forgotten this way";
+    if (type && record.type !== type) return `Record ${id} is a ${record.type}, not a ${type}`;
+    if (!isCurrent(record)) return record.forgottenAt ? "Already forgotten" : "Already superseded";
+    if (!(await this.canWrite(agent, record.type))) return `You can't change ${record.type} records`;
+    if (query && !`${record.title}\n${record.body}`.toLowerCase().includes(query)) return "Doesn't match that text";
+    return null;
+  }
+
+  private async replayedForget(key: string): Promise<ForgetMatch[] | null> {
+    const log = await this.storage.readLog();
+    const hit = log.find((e) => e.idempotencyKey === key);
+    if (!hit) return null;
+    if (hit.action !== "forget") throw new ValidationError("That idempotency key was already used");
+    return log
+      .filter(
+        (e) =>
+          e.action === "forget" &&
+          e.record &&
+          (e.idempotencyKey === key || e.idempotencyKey.startsWith(`${key}:forget:`)),
+      )
+      .map((e) => forgetMatch(e.record!));
+  }
+
+  private async canRead(agent: string, record: ContextRecord): Promise<boolean> {
+    if (agent === USER) return true;
+    if (record.sensitivity === "private") return false;
+    const grant = await this.grantFor(agent);
+    if (!grant?.read.includes(record.type)) return false;
+    if (record.type === "message" && !canSee(record, agent)) return false;
+    return true;
+  }
+
+  private async canWrite(agent: string, type: RecordType): Promise<boolean> {
+    if (agent === USER) return true;
+    const grant = await this.grantFor(agent);
+    return !!grant?.write.includes(type);
+  }
+
+  /**
+   * Drop citation ids this agent cannot open, including records that were
+   * superseded or forgotten. Stored citations stay as they are; a memory made
+   * private or replaced later disappears from the agent's view of the thread
+   * without a rewrite, and never appears in a shared space.
+   */
+  private async redactCitations(
+    agent: string,
+    visible: ContextRecord[],
+    grant: AgentGrant,
+    type: RecordType | undefined,
+  ): Promise<ContextRecord[]> {
+    const needs = visible.some((r) => r.type === "thread" && r.citations && Object.keys(r.citations).length > 0);
+    if (!needs) return visible;
+    const source = (type ? await this.storage.list() : visible).filter(isCurrent);
+    const ids = new Set(this.visibleRecords(agent, source, grant).map((r) => r.id));
+    return visible.map((r) => redactRecord(r, ids));
+  }
+
+  private visibleRecords(agent: string, records: ContextRecord[], grant: AgentGrant): ContextRecord[] {
+    const at = this.clock();
+    return records.filter(
+      (r) =>
+        grant.read.includes(r.type) &&
+        r.sensitivity !== "private" &&
+        (r.type !== "message" || (canSee(r, agent) && !expired(r, at))),
+    );
+  }
+
+  /** A citation has to point at a current record in this same store that the writer can read. */
+  private async assertCiteable(agent: string, ids: string[]): Promise<void> {
+    const grant = agent === USER ? undefined : await this.grantFor(agent);
+    for (const id of ids) {
+      const record = await this.storage.get(id);
+      const current = record && isCurrent(record);
+      if (agent !== USER) {
+        if (!current || record.sensitivity === "private" || record.type === "message" || !grant?.read.includes(record.type)) {
+          throw new ValidationError(`No record ${id} that you can cite. Cite a current memory, preference, or thread you can read.`);
+        }
+        continue;
+      }
+      if (!record) throw new ValidationError(`No record ${id} to cite`);
+      if (!current) throw new ValidationError(`Record ${id} is no longer current. Cite the record that replaced it, or restore it first.`);
+      if (record.sensitivity === "private") {
+        throw new ValidationError("Private records can't be cited, because the citation would point other agents at them");
+      }
+      if (record.type === "message") {
+        throw new ValidationError("Messages can't be cited; cite a memory, preference, or thread");
+      }
     }
   }
 
@@ -842,30 +1292,6 @@ export class Satchel {
   }
 }
 
-const tokenize = (text: string): string[] =>
-  [...new Set(text.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 2))];
-
-function scoreRecord(r: ContextRecord, terms: string[], qLower: string, nowMs: number): number {
-  const title = r.title.toLowerCase();
-  const body = r.body.toLowerCase();
-  const extra =
-    r.type === "thread"
-      ? `${r.decided.join(" ")} ${r.open.join(" ")} ${r.next}`.toLowerCase()
-      : "";
-  let score = 0;
-  for (const t of terms) {
-    if (title.includes(t)) score += 3;
-    if (extra.includes(t)) score += 2;
-    if (body.includes(t)) score += 1;
-  }
-  if (score === 0) return 0;
-  if (title.includes(qLower) || body.includes(qLower)) score += 2;
-  if (r.status === "confirmed") score += 0.35;
-  const ageDays = Math.max(0, (nowMs - Date.parse(r.updatedAt)) / 86_400_000);
-  score += 0.5 / (1 + ageDays / 30);
-  return score;
-}
-
 /** Commutative 3-way set merge: preserves additions & removals from both sides relative to base. */
 function mergeStringSet(base: string[], current: string[], proposed: string[]): string[] {
   const baseSet = new Set(base);
@@ -877,6 +1303,19 @@ function mergeStringSet(base: string[], current: string[], proposed: string[]): 
   }
   return out;
 }
+
+const retiredMessage = (record: ContextRecord) =>
+  record.forgottenAt
+    ? `Record ${record.id} was forgotten. Restore it before editing.`
+    : `Record ${record.id} was replaced by ${record.supersededBy}. It is history now.`;
+
+const forgetMatch = (record: ContextRecord): ForgetMatch => ({
+  id: record.id,
+  type: record.type,
+  title: record.title,
+  version: record.version,
+  body: record.body.length > 280 ? `${record.body.slice(0, 277)}…` : record.body,
+});
 
 /** Whether a message is for this agent: by name, by its member, or to everyone. */
 export const addressedTo = (m: MessageRecord, agent: string) =>
@@ -917,3 +1356,61 @@ export function readByAll(m: MessageRecord, manifest: Manifest | null): boolean 
 const canSee = (m: MessageRecord, agent: string) => addressedTo(m, agent) || m.source.agent === agent;
 
 const expired = (m: MessageRecord, at: string) => m.expiresAt <= at;
+
+const attachesSources = (input: RecordInput) =>
+  input.cite !== undefined ||
+  input.citations !== undefined ||
+  (input.decided ?? []).some((item) => typeof item !== "string") ||
+  (input.addDecided ?? []).some((item) => typeof item !== "string");
+
+/** Ids the writer is attaching now. Citations already stored are not rechecked. */
+function attachedSourceIds(input: RecordInput): string[] {
+  const ids: string[] = [];
+  const take = (sources: string[] | undefined) => {
+    if (sources === undefined) return;
+    ids.push(...(normalizeSources(sources) ?? []));
+  };
+  for (const item of input.decided ?? []) if (typeof item !== "string") take(item.sources);
+  for (const item of input.addDecided ?? []) if (typeof item !== "string") take(item.sources);
+  for (const c of input.cite ?? []) take(c.sources);
+  return [...new Set(ids)];
+}
+
+function normalizeSources(sources: string[]): string[] {
+  const out: string[] = [];
+  for (const raw of sources) {
+    if (typeof raw !== "string") throw new ValidationError("Source ids are record ids");
+    const id = raw.trim();
+    if (!id) continue;
+    if (!SOURCE_ID.test(id)) throw new ValidationError(`"${id.slice(0, 80)}" is not a record id`);
+    if (!out.includes(id)) out.push(id);
+  }
+  if (out.length > MAX_CITATIONS) throw new ValidationError(`Cite at most ${MAX_CITATIONS} records on one decision`);
+  return out;
+}
+
+/** Ids already stored on a thread. Junk left by a hand edit is dropped, not thrown. */
+function storedIds(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out = value.filter((id): id is string => typeof id === "string" && SOURCE_ID.test(id));
+  return out.length ? [...new Set(out)] : undefined;
+}
+
+/** Hide citation ids the reader cannot open. The stored thread is left unchanged. */
+function redactRecord(record: ContextRecord, visibleIds: Set<string>): ContextRecord {
+  if (record.type !== "thread" || !record.citations) return record;
+  const citations: Record<string, string[]> = {};
+  let changed = false;
+  for (const [item, sources] of Object.entries(record.citations)) {
+    const keep = sources.filter((id) => visibleIds.has(id));
+    if (keep.length !== sources.length) changed = true;
+    if (keep.length) citations[item] = keep;
+  }
+  if (Object.keys(citations).length !== Object.keys(record.citations).length) changed = true;
+  if (!changed) return record;
+  if (!Object.keys(citations).length) {
+    const { citations: _drop, ...rest } = record;
+    return rest;
+  }
+  return { ...record, citations };
+}

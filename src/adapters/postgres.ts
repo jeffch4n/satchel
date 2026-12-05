@@ -4,9 +4,12 @@ import {
   VersionConflictError,
   type LogFilter,
   type PutResult,
+  type RecordWrite,
+  type SearchHit,
   type SearchOptions,
   type StorageAdapter,
 } from "../core/adapter.js";
+import { keywordSearch } from "../core/recall.js";
 import type { ContextRecord, LogEvent, Manifest, RecordType } from "../core/types.js";
 
 export interface PostgresOptions {
@@ -17,11 +20,24 @@ export interface PostgresOptions {
 }
 
 const UNIQUE_VIOLATION = "23505";
+const UNDEFINED_COLUMN = "42703";
+const DUPLICATE_COLUMN = "42701";
+const INSUFFICIENT_PRIVILEGE = "42501";
+
+/**
+ * Stored generated document for full-text search. Title weighs more than the
+ * body, which weighs more than thread lists. Punctuation is turned into
+ * spaces first so "$250/night" is searchable as 250 and night, not one token.
+ * English stemming matches "hotels" to "hotel" and "connecting" to "connection".
+ * No external embedding service: this is Postgres's own tsvector.
+ */
+const SEARCH_VECTOR = `setweight(to_tsvector('english', regexp_replace(coalesce(data->>'title', ''), '[^[:alnum:]]+', ' ', 'g')), 'A') || setweight(to_tsvector('english', regexp_replace(coalesce(data->>'body', ''), '[^[:alnum:]]+', ' ', 'g')), 'B') || setweight(to_tsvector('english', regexp_replace(coalesce(data->>'next', '') || ' ' || coalesce(data->>'decided', '') || ' ' || coalesce(data->>'open', '') || ' ' || coalesce(data->>'kind', ''), '[^[:alnum:]]+', ' ', 'g')), 'C')`;
 
 /**
  * Postgres adapter for advanced users. Works with any Postgres 13+,
  * including Supabase and Neon. Each write is one transaction, and version
  * checks happen in the UPDATE itself, so concurrent writers are safe.
+ * Recall uses a stored tsvector and a GIN index, not an external search service.
  */
 export class PostgresAdapter implements StorageAdapter {
   readonly kind = "postgres";
@@ -63,14 +79,7 @@ export class PostgresAdapter implements StorageAdapter {
         updated_at timestamptz NOT NULL,
         data jsonb NOT NULL
       );
-      ALTER TABLE ${this.s}.records
-        ADD COLUMN IF NOT EXISTS search_tsv tsvector GENERATED ALWAYS AS (
-          setweight(to_tsvector('english', coalesce(data->>'title', '')), 'A') ||
-          setweight(to_tsvector('english', coalesce(data->>'next', '') || ' ' || coalesce(data->>'decided', '') || ' ' || coalesce(data->>'open', '')), 'B') ||
-          setweight(to_tsvector('english', coalesce(data->>'body', '')), 'C')
-        ) STORED;
       CREATE INDEX IF NOT EXISTS records_type_idx ON ${this.s}.records (type);
-      CREATE INDEX IF NOT EXISTS records_fts_idx ON ${this.s}.records USING GIN (search_tsv);
       CREATE INDEX IF NOT EXISTS records_message_to_idx ON ${this.s}.records ((data->>'to'))
         WHERE type = 'message';
       CREATE TABLE IF NOT EXISTS ${this.s}.log (
@@ -84,6 +93,30 @@ export class PostgresAdapter implements StorageAdapter {
       CREATE INDEX IF NOT EXISTS log_record_idx ON ${this.s}.log (record_id);
       CREATE INDEX IF NOT EXISTS log_action_idx ON ${this.s}.log (action);
     `);
+    // Stores created before recall existed gain the column here. CREATE TABLE
+    // above is unchanged so an existing database is not recreated.
+    await this.ensureSearchColumn();
+  }
+
+  /**
+   * Full-text search over the stored tsvector. A store that doesn't have the
+   * column yet (moved to Postgres before recall existed) gets it on the first
+   * lookup, when this login can alter the table. A shared-space member login
+   * can't, and falls back to a keyword match over the rows it can already read.
+   */
+  async search(query: string, opts: SearchOptions): Promise<SearchHit[]> {
+    try {
+      return await this.searchFullText(query, opts);
+    } catch (err) {
+      if (codeOf(err) !== UNDEFINED_COLUMN) throw err;
+      try {
+        await this.ensureSearchColumn();
+      } catch (ddl) {
+        if (codeOf(ddl) !== INSUFFICIENT_PRIVILEGE) throw ddl;
+        return keywordSearch(await this.list(), query, opts);
+      }
+      return this.searchFullText(query, opts);
+    }
   }
 
   async getManifest(): Promise<Manifest | null> {
@@ -124,28 +157,44 @@ export class PostgresAdapter implements StorageAdapter {
   }
 
   async put(record: ContextRecord, ifVersion: number, event: LogEvent): Promise<PutResult> {
-    return this.tx(async (c) => {
-      if (await this.seen(c, event.idempotencyKey)) {
-        return { record: (await this.getWith(c, record.id)) ?? record, replayed: true };
-      }
-      const res =
-        ifVersion === 0
-          ? await c.query(
-              `INSERT INTO ${this.s}.records (id, type, version, updated_at, data)
-               VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING`,
-              [record.id, record.type, record.version, record.updatedAt, record],
-            )
-          : await c.query(
-              `UPDATE ${this.s}.records SET version = $3, updated_at = $4, data = $5
-               WHERE id = $1 AND type = $2 AND version = $6`,
-              [record.id, record.type, record.version, record.updatedAt, record, ifVersion],
-            );
-      if (res.rowCount !== 1) {
-        throw new VersionConflictError(record.id, ifVersion, await this.getWith(c, record.id));
-      }
-      await this.insertLog(c, event);
-      return { record, replayed: false };
-    }, event.idempotencyKey, async () => ({ record: (await this.get(record.id)) ?? record, replayed: true }));
+    const { replayed } = await this.apply([{ record, ifVersion, event }]);
+    if (!replayed) return { record, replayed: false };
+    return { record: (await this.get(record.id)) ?? record, replayed: true };
+  }
+
+  async apply(writes: RecordWrite[]): Promise<{ replayed: boolean }> {
+    if (!writes.length) return { replayed: false };
+    const primary = writes[0].event.idempotencyKey;
+    return this.tx(
+      async (c) => {
+        if (await this.seen(c, primary)) return { replayed: true };
+        for (const w of writes) {
+          const current = await this.getWith(c, w.record.id);
+          if ((current?.version ?? 0) !== w.ifVersion || (current && current.type !== w.record.type)) {
+            throw new VersionConflictError(w.record.id, w.ifVersion, current);
+          }
+          const res =
+            w.ifVersion === 0
+              ? await c.query(
+                  `INSERT INTO ${this.s}.records (id, type, version, updated_at, data)
+                   VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING`,
+                  [w.record.id, w.record.type, w.record.version, w.record.updatedAt, w.record],
+                )
+              : await c.query(
+                  `UPDATE ${this.s}.records SET version = $3, updated_at = $4, data = $5
+                   WHERE id = $1 AND type = $2 AND version = $6`,
+                  [w.record.id, w.record.type, w.record.version, w.record.updatedAt, w.record, w.ifVersion],
+                );
+          if (res.rowCount !== 1) {
+            throw new VersionConflictError(w.record.id, w.ifVersion, await this.getWith(c, w.record.id));
+          }
+          await this.insertLog(c, w.event);
+        }
+        return { replayed: false };
+      },
+      primary,
+      async () => ({ replayed: true }),
+    );
   }
 
   async remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {
@@ -169,27 +218,6 @@ export class PostgresAdapter implements StorageAdapter {
        VALUES ($1, $2, $3, $4, $5) ON CONFLICT (idempotency_key) DO NOTHING`,
       [event.at, event.idempotencyKey, event.recordId, event.action, event],
     );
-  }
-
-  async search(query: string, opts: SearchOptions = {}): Promise<ContextRecord[]> {
-    const q = query.trim();
-    if (!q) return [];
-    const limit = Math.min(Math.max(opts.limit ?? 10, 1), 50);
-    const params: unknown[] = [q];
-    let where = `search_tsv @@ websearch_to_tsquery('english', $1)`;
-    if (opts.type) {
-      params.push(opts.type);
-      where += ` AND type = $${params.length}`;
-    }
-    params.push(limit);
-    const { rows } = await this.pool.query(
-      `SELECT data FROM ${this.s}.records
-       WHERE ${where}
-       ORDER BY ts_rank(search_tsv, websearch_to_tsquery('english', $1)) DESC, updated_at DESC
-       LIMIT $${params.length}`,
-      params,
-    );
-    return rows.map((r) => r.data);
   }
 
   async readLog(filter?: LogFilter): Promise<LogEvent[]> {
@@ -236,6 +264,15 @@ export class PostgresAdapter implements StorageAdapter {
     });
   }
 
+  async clear(): Promise<void> {
+    await this.pool.query(`TRUNCATE ${this.s}.manifest, ${this.s}.records, ${this.s}.log`);
+  }
+
+  /** The schema this adapter keeps its tables in. */
+  get schema(): string {
+    return this.s.slice(1, -1);
+  }
+
   private async tx<T>(
     fn: (c: pg.PoolClient) => Promise<T>,
     idempotencyKey?: string,
@@ -255,7 +292,7 @@ export class PostgresAdapter implements StorageAdapter {
       // Two retries of the same write raced: the other one won, so this is a replay.
       if (
         onDuplicateKey &&
-        (err as { code?: string }).code === UNIQUE_VIOLATION &&
+        codeOf(err) === UNIQUE_VIOLATION &&
         idempotencyKey &&
         (await this.seen(this.pool, idempotencyKey))
       ) {
@@ -277,6 +314,37 @@ export class PostgresAdapter implements StorageAdapter {
     return rows[0]?.data ?? null;
   }
 
+  private async ensureSearchColumn(): Promise<void> {
+    try {
+      await this.pool.query(
+        `ALTER TABLE ${this.s}.records ADD COLUMN IF NOT EXISTS search_vector tsvector GENERATED ALWAYS AS (${SEARCH_VECTOR}) STORED`,
+      );
+    } catch (err) {
+      // Two lookups racing to add the column: the other one won.
+      if (codeOf(err) !== DUPLICATE_COLUMN) throw err;
+    }
+    await this.pool.query(`CREATE INDEX IF NOT EXISTS records_search_idx ON ${this.s}.records USING gin (search_vector)`);
+  }
+
+  private async searchFullText(query: string, opts: SearchOptions): Promise<SearchHit[]> {
+    const types = opts.types?.length ? opts.types.join(",") : null;
+    const { rows } = await this.pool.query(
+      `SELECT data, ts_rank(search_vector, q)::float8 AS score
+       FROM ${this.s}.records, websearch_to_tsquery('english', $1) q
+       WHERE search_vector @@ q
+         AND ($2::text IS NULL OR type = ANY(string_to_array($2, ',')))
+         AND ($3::text IS NULL OR coalesce(data->>'sensitivity', 'normal') IS DISTINCT FROM $3)
+         AND coalesce(data->>'supersededBy', '') = ''
+         AND coalesce(data->>'forgottenAt', '') = ''
+       ORDER BY score DESC, updated_at DESC
+       LIMIT $4`,
+      [query, types, opts.skipSensitivity ?? null, opts.limit],
+    );
+    return rows
+      .map((row) => ({ record: row.data as ContextRecord, score: Number(row.score) }))
+      .filter((hit) => hit.score > 0);
+  }
+
   private async insertLog(c: pg.PoolClient, event: LogEvent): Promise<void> {
     await c.query(
       `INSERT INTO ${this.s}.log (at, idempotency_key, record_id, action, event) VALUES ($1, $2, $3, $4, $5)`,
@@ -284,3 +352,5 @@ export class PostgresAdapter implements StorageAdapter {
     );
   }
 }
+
+const codeOf = (err: unknown) => (err as { code?: string }).code;

@@ -16,6 +16,7 @@ import {
   StorageBusyError,
   USER,
   withRetry,
+  type ThreadRecord,
 } from "../src/index.js";
 import { conformance } from "./conformance.js";
 
@@ -89,6 +90,26 @@ describe("Google Sheets adapter", () => {
     expect(tries).toBe(1);
   });
 
+  it("reads a row written before history columns existed, and adds the columns on the next edit", async () => {
+    const client = new FakeSheetsClient();
+    const s = new Satchel(new SheetsAdapter(client));
+    await s.init();
+    const created = await s.write({ type: "preference", title: "Aisle seat" }, { agent: USER });
+    if (created.status !== "written") throw new Error("not written");
+    const rows = client.data.get("Preferences")!;
+    const hashAt = rows[0].indexOf("row_hash");
+    rows[0] = rows[0].slice(0, hashAt + 1);
+    rows[1] = rows[1].slice(0, hashAt + 1);
+
+    const again = new Satchel(new SheetsAdapter(client));
+    expect(await again.get(USER, created.record.id)).toMatchObject({ title: "Aisle seat" });
+    expect(await again.get(USER, created.record.id)).not.toHaveProperty("supersededBy");
+    await again.write({ id: created.record.id, type: "preference", body: "Always" }, { agent: USER, ifVersion: 1 });
+    expect(client.data.get("Preferences")![0]).toContain("superseded_by");
+    expect(client.data.get("Preferences")![0]).toContain("forgotten_at");
+    expect((await again.get(USER, created.record.id))?.body).toBe("Always");
+  });
+
   it("adds the Messages tab to a sheet made before messages existed", async () => {
     const client = new FakeSheetsClient();
     const s = new Satchel(new SheetsAdapter(client));
@@ -100,6 +121,52 @@ describe("Google Sheets adapter", () => {
     await s.sendMessage({ to: "dots", body: "hello" }, { agent: "muse" });
     expect(client.data.get("Messages")?.[0]).toContain("read_by");
     expect((await s.inbox("dots")).map((m) => m.body)).toEqual(["hello"]);
+  });
+
+  it("keeps the old thread columns, and reads a row saved before citations existed", async () => {
+    const client = new FakeSheetsClient();
+    const s = new Satchel(new SheetsAdapter(client));
+    await s.init();
+    const mem = await s.write({ type: "memory", title: "Note", body: "Gion" }, { agent: USER });
+    const plain = await s.write({ type: "thread", title: "Old", decided: ["Apr 3 to 12"], next: "Book" }, { agent: USER });
+    if (mem.status !== "written" || plain.status !== "written") throw new Error("not written");
+
+    const rows = client.data.get("Threads")!;
+    const plainRow = rows[1];
+    // id … updated_at, decided, still_open, next, assignee, row_hash, then four empty history cells.
+    // Citations do not add a column; they are written into the decided cell.
+    expect(plainRow).toHaveLength(20);
+    expect(plainRow[11]).toBe("Apr 3 to 12");
+    expect(plainRow.slice(16)).toEqual(["", "", "", ""]);
+
+    // A cell written by an older Satchel: plain text, same columns.
+    const planted = [...plainRow];
+    planted[0] = "planted-old";
+    planted[1] = "Planted";
+    rows.push(planted);
+    const old = await s.storage.get("planted-old");
+    expect(old).toMatchObject({ type: "thread", title: "Planted", decided: ["Apr 3 to 12"] });
+    expect(old?.type === "thread" && old.citations).toBeUndefined();
+
+    const cited = await s.write(
+      { id: plain.record.id, type: "thread", cite: [{ item: "Apr 3 to 12", sources: [mem.record.id] }] },
+      { agent: USER, ifVersion: 1 },
+    );
+    expect(cited.status).toBe("written");
+    const citedRow = client.data.get("Threads")!.find((r) => r[0] === plain.record.id)!;
+    expect(citedRow).toHaveLength(20);
+    expect(citedRow[11]).toBe(`Apr 3 to 12 [[src:${mem.record.id}]]`);
+    expect(citedRow[15]).not.toBe(plainRow[15]);
+    expect(await s.storage.get(plain.record.id)).toMatchObject({
+      citations: { "Apr 3 to 12": [mem.record.id] },
+    });
+
+    // Editing only the cited ids is a hand edit: the next write is kept as a conflict.
+    citedRow[11] = "Apr 3 to 12 [[src:someone-else]]";
+    const blocked = await s.write({ id: plain.record.id, type: "thread", next: "Rebook" }, { agent: USER, ifVersion: 2 });
+    expect(blocked.status).toBe("conflict");
+    const kept = await s.storage.get(plain.record.id);
+    expect(kept).toMatchObject({ next: "Book", citations: { "Apr 3 to 12": ["someone-else"] } });
   });
 });
 
@@ -149,6 +216,19 @@ describe("Markdown records", () => {
     };
     expect(markdownToRecord(recordToMarkdown(record))).toEqual(record);
   });
+
+  it("round-trips citations and still reads a thread that has none", () => {
+    const cited: ThreadRecord = {
+      id: "01J", type: "thread", title: "Japan", body: "Notes", version: 2, status: "suggested",
+      sensitivity: "normal", source: { agent: "user" }, createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-02T00:00:00.000Z", decided: ["Stay in a ryokan"], open: [], next: "Book",
+      citations: { "Stay in a ryokan": ["01MEM"] },
+    };
+    expect(markdownToRecord(recordToMarkdown(cited))).toEqual(cited);
+    const { citations: _drop, ...old } = cited;
+    const read = markdownToRecord(recordToMarkdown(old));
+    expect(read.type === "thread" && read.citations).toBeUndefined();
+  });
 });
 
 describe("Advanced features (search, 3-way thread merge, log filters, ranked handoff)", () => {
@@ -192,29 +272,14 @@ describe("Advanced features (search, 3-way thread merge, log filters, ranked han
     expect(r3.status).toBe("conflict");
   });
 
-  it("ranks search results by relevance and respects grants & privacy", async () => {
+  it("filters readLog by action and limit", async () => {
     const s = new Satchel(new MemoryAdapter());
     await s.init();
-    await s.grant({ agent: "muse", read: ["preference", "memory", "thread"], write: ["memory"] });
     await s.write({ type: "preference", title: "Hotel preference", body: "Prefer quiet boutique hotels near transit" }, { agent: USER });
     await s.write({ type: "memory", title: "Tokyo ramen spots", body: "Afuri and Fuunji in Shinjuku" }, { agent: USER });
     await s.write({ type: "memory", title: "Secret hotel code", body: "VIP hotel door code 9999", sensitivity: "private" }, { agent: USER });
 
-    const hits = await s.search("muse", "hotel transit");
-    expect(hits.map((h) => h.title)).toEqual(["Hotel preference"]);
-    expect(hits.some((h) => h.sensitivity === "private")).toBe(false);
-
     const logOnly = await s.storage.readLog({ action: "create", limit: 2 });
     expect(logOnly).toHaveLength(2);
-  });
-
-  it("surfaces ranked recent memories in handoffText", async () => {
-    const s = new Satchel(new MemoryAdapter());
-    await s.init();
-    await s.grant({ agent: "muse", read: ["memory", "preference"], write: [] });
-    await s.write({ type: "memory", title: "Alex's birthday is June 12", status: "confirmed" }, { agent: USER, confirmedBy: "user" });
-    const text = handoffText(await s.list("muse"));
-    expect(text).toContain("Recent memories:");
-    expect(text).toContain("Alex's birthday is June 12");
   });
 });

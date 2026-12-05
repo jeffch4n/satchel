@@ -37,6 +37,21 @@ interface BaseRecord {
   observedAt?: string;
   createdAt: string;
   updatedAt: string;
+  /**
+   * Id of the record that replaced this one. When set, this record is history:
+   * it stays stored but drops out of current reads. Absent on older records
+   * and on anything still current.
+   */
+  supersededBy?: string;
+  /**
+   * Ids of records this one replaced, oldest first. History only: a record is
+   * current or not based on its own `supersededBy` and `forgottenAt`.
+   */
+  supersedes?: string[];
+  /** When this record was soft-deleted. ISO 8601. Absent means not forgotten. */
+  forgottenAt?: string;
+  /** Who forgot it: an agent name, or "user". */
+  forgottenBy?: string;
 }
 
 export interface PreferenceRecord extends BaseRecord {
@@ -48,7 +63,12 @@ export interface MemoryRecord extends BaseRecord {
   kind: MemoryKind;
 }
 
-/** An active goal, in three parts. Generalizes the Relay trip card. */
+/**
+ * An active goal, in three parts. Generalizes the Relay trip card.
+ * `citations` points from a decided item back to the records it rests on,
+ * so the next agent can open the evidence instead of overwriting the conclusion.
+ * Absent on threads written before citations existed.
+ */
 export interface ThreadRecord extends BaseRecord {
   type: "thread";
   decided: string[];
@@ -56,6 +76,8 @@ export interface ThreadRecord extends BaseRecord {
   next: string;
   /** In a shared space: the memberId who owns the next step. */
   assignee?: string;
+  /** Record ids keyed by the exact decided text. Omitted when nothing is cited. */
+  citations?: Record<string, string[]>;
 }
 
 /**
@@ -85,7 +107,10 @@ export interface MessageRecord extends BaseRecord {
 
 export type ContextRecord = PreferenceRecord | MemoryRecord | ThreadRecord | MessageRecord;
 
-export type LogAction = "create" | "update" | "delete" | "conflict";
+/** A record assistants should treat as true now. Old rows with neither field set are current. */
+export const isCurrent = (record: ContextRecord): boolean => !record.supersededBy && !record.forgottenAt;
+
+export type LogAction = "create" | "update" | "delete" | "conflict" | "supersede" | "forget" | "restore";
 
 /** One line of the append-only change log. Never rewritten. */
 export interface LogEvent {
@@ -113,6 +138,19 @@ export interface AgentGrant {
    * before keys could be replaced; any key for the agent works then.
    */
   tokenId?: string;
+  /**
+   * Name to show for this agent when it isn't one of the built-in assistants,
+   * for example the MCP client's own name. The hosted app sets it; the engine
+   * only stores it.
+   */
+  label?: string;
+  /**
+   * Id of the OAuth refresh token that is valid for this agent right now.
+   * Absent when the agent only uses a pasted key. Replacing or reusing a
+   * refresh token changes it. Lives in the user's manifest; the server keeps
+   * no copy. The hosted app is the only writer.
+   */
+  oauthRefreshId?: string;
   /**
    * Where to wake this agent when a message arrives for it (A2A). Optional:
    * an agent without one checks its inbox on a schedule or when the user
@@ -156,6 +194,27 @@ export interface Member {
   name: string;
   role: MemberRole;
   joinedAt: string;
+  /** Postgres spaces: this member's own database login, so removing them can drop it. Not a secret. */
+  dbRole?: string;
+}
+
+/**
+ * Set on a store whose contents moved to another backend (e.g. a Google
+ * Sheet that moved to Postgres). Old keys still point here, so the server
+ * follows `target` instead of asking every assistant for a new key. Targets
+ * are sealed with the server key: the user's storage never holds a database
+ * password in readable form.
+ */
+export interface MovedTo {
+  /** Backend kind of the new home, e.g. "postgres". */
+  kind: string;
+  at: string;
+  /** Sealed storage access for the new home (the owner's, in a shared space). */
+  target: string;
+  /** Shared spaces: each member's own sealed access, by memberId. */
+  members?: Record<string, string>;
+  /** Where it went, for showing the user; never a password. */
+  label?: string;
 }
 
 /**
@@ -185,4 +244,12 @@ export interface Manifest {
   members?: Member[];
   /** Private space: the shared spaces this user has joined. */
   spaces?: SpaceLink[];
+  /**
+   * While a move to another backend copies this store: writes are refused
+   * until then (ISO 8601), so nothing is lost. Expires on its own if the
+   * move dies.
+   */
+  lockedUntil?: string;
+  /** This store moved; its contents live at the new home. */
+  movedTo?: MovedTo;
 }

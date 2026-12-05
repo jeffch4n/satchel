@@ -44,7 +44,8 @@ export function field(label: string, value: string, opts: { secret?: boolean; mu
   }</div>`;
 }
 
-const SAY_CHECK = "Check Satchel at the start of each task, and save anything I'd want my other assistants to know.";
+const SAY_CHECK =
+  "Check Satchel at the start of each task. When I tell you a preference, a decision, or something to remember, call satchel_capture with my words so it isn't lost.";
 
 const keyField = (ctx: GuideContext, what = "Secret key") =>
   field(
@@ -62,10 +63,14 @@ const mcpFallback = (ctx: GuideContext) => `
 const genericMcp = (name: string) => (ctx: GuideContext) => `
   <ol class="steps">
     <li>In ${esc(name)}, add a remote MCP server (sometimes called a connector or tool server) named <strong>Satchel</strong>.</li>
-    <li>${field("Server URL", ctx.endpoint)}</li>
-    <li>${keyField(ctx)}${mcpFallback(ctx)}</li>
+    <li>Paste this URL and leave any key field blank. ${esc(name)} opens a browser so you can sign in with Google.
+      ${field("Server URL", ctx.endpoint)}</li>
     <li>Then tell ${esc(name)}: ${field("Say this", SAY_CHECK)}</li>
-  </ol>`;
+  </ol>
+  <details class="more"><summary>If it asks for a key instead of signing in</summary>
+    ${keyField(ctx)}
+    ${mcpFallback(ctx)}
+  </details>`;
 
 export const GUIDES: AgentGuide[] = [
   {
@@ -76,10 +81,14 @@ export const GUIDES: AgentGuide[] = [
     steps: (ctx) => `
       <ol class="steps">
         <li>Ask Muse to add a remote MCP server named <strong>Satchel</strong>, or use Muse's add-server command.</li>
-        <li>${field("Server URL", ctx.endpoint)}</li>
-        <li>When Muse asks for an <strong>API key</strong>, a token or an auth header, paste this: ${keyField(ctx)}${mcpFallback(ctx)}</li>
+        <li>Paste this URL and leave the key blank. Muse opens a browser so you can sign in with Google.
+          ${field("Server URL", ctx.endpoint)}</li>
         <li>Then tell Muse: ${field("Say this", SAY_CHECK)}</li>
-      </ol>`,
+      </ol>
+      <details class="more"><summary>If Muse asks for an API key instead of signing in</summary>
+        ${keyField(ctx)}
+        ${mcpFallback(ctx)}
+      </details>`,
   },
   {
     id: "dots",
@@ -90,10 +99,10 @@ export const GUIDES: AgentGuide[] = [
       <p>Dots can't add MCP servers yet, so you carry context to it by copy-paste. It takes a few seconds per conversation.</p>
       <ol class="steps">
         <li><strong>Give Dots your context.</strong> Copy this and paste it into Dots at the start of a conversation. It's built fresh each time you open this page.
-          ${field("Handoff for Dots", ctx.handoff ?? "No shared context yet.", { multiline: true })}</li>
+          ${field("Handoff for Dots", ctx.handoff ?? "No shared context yet.", { multiline: true, note: "A short profile, not everything in your Satchel." })}</li>
         <li><strong>Ask Dots for a note at the end.</strong>
           ${field("Say this to Dots", "Before we finish, give me a short \"Satchel note\": anything I decided or told you that my other assistants should know.")}</li>
-        <li><strong>Save that note to Satchel.</strong> Paste it here and Muse and your other assistants will see it.
+        <li><strong>Save that note to Satchel.</strong> Paste it here. Satchel turns clear statements into suggestions you can confirm, and your other assistants will see them.
           <form method="post" action="/api/connect/manage" class="note-form">
             <input type="hidden" name="action" value="note"><input type="hidden" name="agent" value="${esc(ctx.id)}">
             <textarea name="text" rows="4" maxlength="4000" required placeholder="Paste Dots' note"></textarea>
@@ -110,10 +119,14 @@ export const GUIDES: AgentGuide[] = [
     steps: (ctx) => `
       <ol class="steps">
         <li>In Claude, open <strong>Settings → Connectors</strong> and choose <strong>Add custom connector</strong>.</li>
-        <li>Name it <strong>Satchel</strong> and paste this as the URL. It has the key built in, because Claude's form has no key field.
-          ${field("Connector URL", ctx.urlOnly, { secret: true, note: "This URL contains your secret key — treat it like a password and don't share it." })}</li>
+        <li>Name it <strong>Satchel</strong> and paste only this URL. Claude opens a browser; sign in with Google.
+          ${field("Connector URL", ctx.endpoint)}</li>
         <li>Turn the connector on in a chat, then say: ${field("Say this", SAY_CHECK)}</li>
-      </ol>`,
+      </ol>
+      <details class="more"><summary>If Claude asks you to paste a key</summary>
+        ${field("Connector URL with the key built in", ctx.urlOnly, { secret: true, note: "This URL contains your secret key. Treat it like a password and don't share it." })}
+        ${keyField(ctx)}
+      </details>`,
   },
   {
     id: "chatgpt",
@@ -122,11 +135,15 @@ export const GUIDES: AgentGuide[] = [
     hint: "Connects directly (developer mode)",
     steps: (ctx) => `
       <ol class="steps">
-        <li>In ChatGPT, open <strong>Settings → Apps &amp; Connectors → Advanced settings</strong> and turn on <strong>Developer mode</strong>.</li>
-        <li>Create a new app or connector named <strong>Satchel</strong>, choose <strong>No authentication</strong>, and paste this as the MCP server URL:
-          ${field("MCP server URL", ctx.urlOnly, { secret: true, note: "This URL contains your secret key — treat it like a password and don't share it." })}</li>
+        <li>In ChatGPT, open <strong>Settings → Apps &amp; Connectors</strong> and turn on <strong>Developer mode</strong> if it asks.</li>
+        <li>Create a connector named <strong>Satchel</strong> and paste this URL. ChatGPT opens a browser; sign in with Google.
+          ${field("MCP server URL", ctx.endpoint)}</li>
         <li>Pick Satchel in a chat's tools menu, then say: ${field("Say this", SAY_CHECK)}</li>
       </ol>
+      <details class="more"><summary>If ChatGPT has no sign-in step</summary>
+        <p>Choose <strong>No authentication</strong> and paste the URL with the key built in.</p>
+        ${field("MCP server URL with the key built in", ctx.urlOnly, { secret: true, note: "This URL contains your secret key. Treat it like a password and don't share it." })}
+      </details>
       <p class="small">Menus move around; if yours differ, look for "connectors" or "MCP" in ChatGPT's settings.</p>`,
   },
   {
@@ -146,6 +163,19 @@ export const guideFor = (agent: string): AgentGuide =>
     hint: "Connects directly (MCP)",
     steps: genericMcp(agent),
   };
+
+/**
+ * The guide to show for a grant. A known assistant keeps its own steps. An
+ * OAuth client that isn't in the list is shown under the name it registered
+ * with, and gets the URL-first steps.
+ */
+export function guideForGrant(agent: string, label?: string): AgentGuide {
+  const known = GUIDES.find((g) => g.id === agent);
+  const name = label?.trim();
+  if (known) return name && name !== known.name ? { ...known, name } : known;
+  const shown = name || agent;
+  return { id: agent, name: shown, method: "mcp", hint: "Connects directly (MCP)", steps: genericMcp(shown) };
+}
 
 export const agentName = (agent: string) => guideFor(agent).name;
 
@@ -222,7 +252,7 @@ a{color:var(--accent)}
 .pick:has(input:checked){border-color:var(--accent);background:var(--accent-soft);box-shadow:0 0 0 1px var(--accent)}
 .pick input{margin-top:4px;accent-color:var(--accent)}.pick small{display:block;color:var(--muted);font-size:13px}
 .label,label[for]{display:block;color:var(--muted);font-size:14px;margin-top:14px;font-weight:500}
-input[type=text],input:not([type]),input[type=email],textarea{display:block;width:100%;font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:inherit;margin-top:4px}
+input[type=text],input:not([type]),input[type=email],input[type=password],textarea{display:block;width:100%;font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:inherit;margin-top:4px}
 textarea{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical}
 button{position:relative;display:inline-flex;align-items:center;gap:9px;font:inherit;font-size:14.5px;padding:10px 22px 10px 14px;border-radius:7px 24px 24px 7px;border:1.5px solid var(--strap-edge);background:var(--strap-bg);color:var(--strap-fg);cursor:pointer;font-weight:600;box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 2.5px 0 var(--strap-edge);transition:transform 110ms ease,box-shadow 110ms ease}
 button::before{content:"";width:10px;height:10px;border-radius:50%;background:radial-gradient(circle at 35% 30%,var(--brass-hi),var(--brass) 56%,#7a4e12 100%);box-shadow:inset 0 1px 1px rgba(255,255,255,.7),0 1px 2px rgba(0,0,0,.4);flex-shrink:0}
@@ -263,4 +293,8 @@ details.agent .body{padding:0 18px 18px;border-top:1px solid var(--line)}
 .context-card h4{margin:0 0 6px;font-size:14.5px;color:var(--fg)}
 .context-card ul{margin:4px 0 0;padding-left:18px;color:var(--muted)}
 .context-card .next{margin-top:8px;font-size:13px;color:var(--pine);font-weight:600}
+.suggest{display:block;padding:10px 0;border-bottom:1px solid var(--line);cursor:pointer}
+.suggest:last-of-type{border-bottom:0}
+.suggest-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.suggest input{width:auto;margin:0;accent-color:var(--accent)}
 `;

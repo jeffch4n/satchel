@@ -4,6 +4,7 @@ import {
   VersionConflictError,
   type LogFilter,
   type PutResult,
+  type RecordWrite,
   type StorageAdapter,
 } from "../core/adapter.js";
 import { markdownToRecord, recordToMarkdown, stableJson } from "../core/files.js";
@@ -223,27 +224,39 @@ export class GitHubAdapter implements StorageAdapter {
   }
 
   async put(record: ContextRecord, ifVersion: number, event: LogEvent): Promise<PutResult> {
-    if (await this.seen(event.idempotencyKey)) {
-      return { record: (await this.get(record.id)) ?? record, replayed: true };
-    }
-    const found = await this.find(record.id);
-    if ((found?.record.version ?? 0) !== ifVersion) {
-      throw new VersionConflictError(record.id, ifVersion, found?.record ?? null);
-    }
-    if (found && found.record.type !== record.type) {
-      throw new VersionConflictError(record.id, ifVersion, found.record);
-    }
-    const path = `${FOLDERS[record.type]}/${record.id}.md`;
-    try {
-      await this.client.putFile(path, recordToMarkdown(record), `satchel: ${event.action} ${record.type} ${record.id}`, found?.sha);
-    } catch (err) {
-      if (err instanceof GitHubConflictError) {
-        throw new VersionConflictError(record.id, ifVersion, await this.get(record.id));
+    const { replayed } = await this.apply([{ record, ifVersion, event }]);
+    if (!replayed) return { record, replayed: false };
+    return { record: (await this.get(record.id)) ?? record, replayed: true };
+  }
+
+  async apply(writes: RecordWrite[]): Promise<{ replayed: boolean }> {
+    if (!writes.length) return { replayed: false };
+    if (await this.seen(writes[0].event.idempotencyKey)) return { replayed: true };
+    // Pre-validate every version before mutating any file.
+    const checked: { write: RecordWrite; found: { record: ContextRecord; path: string; sha: string } | null }[] = [];
+    for (const w of writes) {
+      const found = await this.find(w.record.id);
+      if ((found?.record.version ?? 0) !== w.ifVersion) {
+        throw new VersionConflictError(w.record.id, w.ifVersion, found?.record ?? null);
       }
-      throw err;
+      if (found && found.record.type !== w.record.type) {
+        throw new VersionConflictError(w.record.id, w.ifVersion, found.record);
+      }
+      checked.push({ write: w, found });
     }
-    await this.appendLog(event);
-    return { record, replayed: false };
+    for (const { write: w, found } of checked) {
+      const path = `${FOLDERS[w.record.type]}/${w.record.id}.md`;
+      try {
+        await this.client.putFile(path, recordToMarkdown(w.record), `satchel: ${w.event.action} ${w.record.type} ${w.record.id}`, found?.sha);
+      } catch (err) {
+        if (err instanceof GitHubConflictError) {
+          throw new VersionConflictError(w.record.id, w.ifVersion, await this.get(w.record.id));
+        }
+        throw err;
+      }
+      await this.appendLog(w.event);
+    }
+    return { replayed: false };
   }
 
   async remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {
@@ -310,6 +323,16 @@ export class GitHubAdapter implements StorageAdapter {
     for (const [path, content] of byMonth) {
       const existing = await this.client.getFile(path);
       await this.client.putFile(path, (existing?.content ?? "") + content, `satchel: import ${path}`, existing?.sha);
+    }
+  }
+
+  async clear(): Promise<void> {
+    const manifest = await this.client.getFile("manifest.json");
+    if (manifest) await this.client.deleteFile("manifest.json", "satchel: clear manifest", manifest.sha);
+    for (const dir of [...Object.values(FOLDERS), "log"]) {
+      for (const e of await this.client.listDir(dir)) {
+        await this.client.deleteFile(e.path, `satchel: clear ${e.path}`, e.sha);
+      }
     }
   }
 

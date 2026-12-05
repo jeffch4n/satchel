@@ -1,16 +1,10 @@
-import type { ContextRecord, LogAction, LogEvent, Manifest, RecordType } from "./types.js";
+import type { ContextRecord, LogAction, LogEvent, Manifest, RecordType, Sensitivity } from "./types.js";
 
 /** Optional filter pushdown for `readLog()`. */
 export interface LogFilter {
   recordId?: string;
   action?: LogAction;
   since?: string;
-  limit?: number;
-}
-
-/** Optional search options for `StorageAdapter.search()`. */
-export interface SearchOptions {
-  type?: RecordType;
   limit?: number;
 }
 
@@ -35,6 +29,16 @@ export interface PutResult {
   record: ContextRecord;
   /** True when this idempotency key was already applied and nothing new was written. */
   replayed: boolean;
+}
+
+/**
+ * One version-checked write inside `apply`. The record's `version` is already
+ * the new version. `ifVersion` is what the writer read; 0 means "must not exist".
+ */
+export interface RecordWrite {
+  record: ContextRecord;
+  ifVersion: number;
+  event: LogEvent;
 }
 
 /**
@@ -68,6 +72,20 @@ export interface StorageAdapter {
    */
   put(record: ContextRecord, ifVersion: number, event: LogEvent): Promise<PutResult>;
 
+  /**
+   * Apply every write, or none.
+   *
+   * - If the first event's idempotency key was already applied, write nothing
+   *   and return `replayed: true`. The whole batch shares that one outcome,
+   *   because the writes land together.
+   * - If any `ifVersion` does not match, write nothing and throw
+   *   VersionConflictError for that record.
+   *
+   * Used when one change updates several records, such as replacing an old
+   * fact or forgetting a set of them. `put` is the one-record case.
+   */
+  apply(writes: RecordWrite[]): Promise<{ replayed: boolean }>;
+
   /** Delete with the same version and idempotency rules as `put`. */
   remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }>;
 
@@ -77,14 +95,40 @@ export interface StorageAdapter {
   /** Log events, oldest first. Adapters may push filters down to storage. */
   readLog(filter?: LogFilter): Promise<LogEvent[]>;
 
-  /** Optional native full-text / hybrid search. Falls back to in-memory BM25 in Satchel. */
-  search?(query: string, opts?: SearchOptions): Promise<ContextRecord[]>;
+  /**
+   * Optional. Records matching `query`, best first, before grants are applied.
+   * Postgres ranks with full-text search. The Sheets and memory adapters use a
+   * keyword match. An adapter that omits this gets that same keyword match from
+   * Satchel.recall, so a lookup works on any store.
+   * `limit` is a candidate window: the caller drops records the reader can't see.
+   */
+  search?(query: string, opts: SearchOptions): Promise<SearchHit[]>;
 
   /**
    * Load a full export into an EMPTY store, keeping versions and history
    * exactly. Used to move between backends. Throws if the store has records.
    */
   importAll(records: ContextRecord[], log: LogEvent[]): Promise<void>;
+
+  /**
+   * Optional: remove everything (manifest, records, log). Only used to undo
+   * a move that failed partway, on a store the move found empty.
+   */
+  clear?(): Promise<void>;
+}
+
+export interface SearchOptions {
+  /** How many matches to return, best first. */
+  limit: number;
+  types?: RecordType[];
+  /** Drop records of this sensitivity before ranking, so they don't use up `limit`. */
+  skipSensitivity?: Sensitivity;
+}
+
+/** A search match. `score` is higher for a closer match and is not a probability. */
+export interface SearchHit {
+  record: ContextRecord;
+  score: number;
 }
 
 export class StoreNotEmptyError extends Error {

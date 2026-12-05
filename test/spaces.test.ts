@@ -100,6 +100,7 @@ describe("shared spaces", () => {
     expect(handoff).not.toContain("passport");
     expect(handoff).not.toContain("pottery");
     expect(JSON.stringify((await alexMuse("satchel_list")).json())).not.toContain("pottery");
+    expect(JSON.stringify((await alexMuse("satchel_recall", { query: "pottery passport" })).json())).not.toContain("pottery");
 
     // Read state counts per person in a space: once any of Alex's assistants
     // has read it, everyone it was for has, so it is deleted.
@@ -166,21 +167,138 @@ describe("shared spaces", () => {
     expect((await muse("satchel_write", { space: "Home", type: "thread", title: "x", assignee: "Sam" })).text).toContain('No member "Sam"');
   });
 
+  it("forgets only in the space you name", async () => {
+    const { connect, jeff, home } = await household();
+    const muse = await connect("jeff", "muse");
+    const priv = (await muse("satchel_write", { type: "memory", title: "Shared phrase", body: "private copy" })).json();
+    const shared = (await muse("satchel_write", { space: "Home", type: "memory", title: "Shared phrase", body: "home copy" })).json();
+
+    const own = (await muse("satchel_forget", { query: "Shared phrase" })).json();
+    expect(own.status).toBe("preview");
+    expect(own.matches.map((m: { body: string }) => m.body)).toEqual(["private copy"]);
+    const inHome = (await muse("satchel_forget", { space: "Home", query: "Shared phrase" })).json();
+    expect(inHome.matches.map((m: { body: string }) => m.body)).toEqual(["home copy"]);
+
+    const forgotten = (await muse("satchel_forget", {
+      space: "Home",
+      ids: [shared.record.id],
+      confirm: true,
+      expected: [{ id: shared.record.id, ifVersion: shared.record.version }],
+    })).json();
+    expect(forgotten.status).toBe("forgotten");
+    expect((await jeff.list(USER)).map((r) => r.body)).toContain("private copy");
+    expect((await home.list(USER)).map((r) => r.title)).not.toContain("Shared phrase");
+    expect(await home.storage.get(shared.record.id)).toMatchObject({ forgottenBy: expect.stringMatching(/\/muse$/) });
+    expect(priv.record.id).not.toBe(shared.record.id);
+  });
+
+  it("captures into the named space and does not copy private facts into it", async () => {
+    const { connect, jeff, home, link } = await household();
+    const muse = await connect("jeff", "muse");
+    const captured = await muse("satchel_capture", {
+      space: "Home",
+      text: "I prefer aisle seats. My passport number is X123456.",
+    });
+    expect(captured.isError).toBe(false);
+    const body = captured.json();
+    expect(body.space).toBe(link.id);
+    expect(body.suggested.map((item: { title: string }) => item.title)).toEqual(["Prefers aisle seats"]);
+    expect(body.suggested[0].status).toBe("suggested");
+    expect(body.skipped.some((item: { reason: string }) => /private/i.test(item.reason))).toBe(true);
+    expect(JSON.stringify(body)).not.toMatch(/X123456/);
+    const shared = await home.list(USER);
+    expect(shared.map((record) => record.title)).toEqual(["Prefers aisle seats"]);
+    expect(shared[0]).toMatchObject({ status: "suggested", sensitivity: "normal" });
+    expect(JSON.stringify(shared)).not.toMatch(/passport|X123456/i);
+    expect((await jeff.list(USER)).map((record) => record.title)).not.toContain("Prefers aisle seats");
+  });
+
+  it("keeps private memories, and their ids, out of a shared handoff", async () => {
+    const { connect, jeff } = await household();
+    const secret = await jeff.write({ type: "memory", title: "Passport scan", body: "secret-number-99", sensitivity: "private" }, { agent: USER });
+    const local = await jeff.write({ type: "memory", title: "Pottery kiln notes", body: "private-kiln-temp" }, { agent: USER });
+    if (secret.status !== "written" || local.status !== "written") throw new Error("setup");
+    const muse = await connect("jeff", "muse");
+
+    const leaked = await muse("satchel_write", {
+      space: "Home",
+      type: "thread",
+      title: "Weekend",
+      decided: ["Visit the kiln"],
+      cite: [{ item: "Visit the kiln", sources: [local.record.id] }],
+      next: "Pick a day",
+    });
+    expect(leaked.isError).toBe(true);
+    expect(leaked.text).not.toContain("private-kiln");
+    expect(leaked.text).not.toContain("secret-number");
+
+    const sharedMem = await muse("satchel_write", { space: "Home", type: "memory", title: "Shared kiln", body: "The shared studio on Pine St" });
+    expect(sharedMem.isError).toBe(false);
+    const ok = await muse("satchel_write", {
+      space: "Home",
+      type: "thread",
+      title: "Weekend",
+      decided: ["Visit the kiln"],
+      cite: [{ item: "Visit the kiln", sources: [sharedMem.json().record.id] }],
+      next: "Pick a day",
+    });
+    expect(ok.isError).toBe(false);
+    expect(ok.json().record.citations).toEqual({ "Visit the kiln": [sharedMem.json().record.id] });
+
+    const alex = await connect("alex", "muse");
+    const handoff = (await alex("satchel_handoff")).text;
+    expect(handoff).toContain(`Visit the kiln [${sharedMem.json().record.id}]`);
+    expect(handoff).toContain("Pine St");
+    expect(handoff).not.toContain("secret-number");
+    expect(handoff).not.toContain("private-kiln");
+    expect(handoff).not.toContain(local.record.id);
+    expect(handoff).not.toContain(secret.record.id);
+    expect(handoff).not.toContain("passport");
+  });
+
   it("cuts off a removed member's assistants and lets a member leave", async () => {
     const { connect, home, alex, link } = await household();
     await home.write({ type: "preference", title: "No peanuts in the house" }, { agent: USER });
     const alexMuse = await connect("alex", "muse");
     expect((await alexMuse("satchel_list", { space: "Home" })).json().map((r: { title: string }) => r.title)).toEqual(["No peanuts in the house"]);
+    expect((await alexMuse("satchel_recall", { query: "peanuts", space: "Home" })).json().results[0].record.title).toBe("No peanuts in the house");
 
     const alexId = (await alex.manifest()).owner!.memberId;
     await home.removeMember(alexId);
     expect((await alexMuse("satchel_list", { space: "Home" })).json()).toEqual([]);
+    expect((await alexMuse("satchel_recall", { query: "peanuts", space: "Home" })).json().results).toEqual([]);
     expect((await alexMuse("satchel_write", { space: "Home", type: "preference", title: "x" })).isError).toBe(true);
 
     await expect(home.removeMember((await home.manifest()).members![0].memberId)).rejects.toBeInstanceOf(ValidationError);
     await leaveSpace({ priv: alex, spaceId: link.id, key });
     expect((await alex.manifest()).spaces).toEqual([]);
     expect((await alexMuse("satchel_spaces")).json()).toHaveLength(1);
+  });
+
+  it("recalls inside the named space and never another person's private context", async () => {
+    const { connect, jeff, home } = await household();
+    await jeff.write({ type: "memory", title: "Lisbon tram schedule", body: "Buy a viva viagem card" }, { agent: USER });
+    await home.write({ type: "preference", title: "School pickup is at 4" }, { agent: USER });
+    const jeffMuse = await connect("jeff", "muse");
+    const alexMuse = await connect("alex", "muse");
+    const homeId = (await home.manifest()).space!.id;
+
+    const tram = (await jeffMuse("satchel_recall", { query: "tram card" })).json();
+    expect(tram.results.map((r: { record: { title: string; space?: string } }) => [r.record.title, r.record.space])).toEqual([
+      ["Lisbon tram schedule", "private"],
+    ]);
+    expect((await jeffMuse("satchel_recall", { query: "tram", space: "Home" })).json().results).toEqual([]);
+
+    const pickup = (await jeffMuse("satchel_recall", { query: "school pickup", space: "Home" })).json();
+    expect(pickup.results.map((r: { record: { title: string; space: string } }) => [r.record.title, r.record.space])).toEqual([
+      ["School pickup is at 4", homeId],
+    ]);
+
+    const alex = JSON.stringify((await alexMuse("satchel_recall", { query: "pottery passport tram" })).json());
+    expect(alex).not.toContain("pottery");
+    expect(alex).not.toContain("passport");
+    expect(alex).not.toContain("tram");
+    expect((await alexMuse("satchel_recall", { query: "school pickup" })).json().results[0].record.title).toBe("School pickup is at 4");
   });
 
   it("reports a space it can't open without failing the rest", async () => {

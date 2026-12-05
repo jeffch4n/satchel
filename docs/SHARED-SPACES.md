@@ -172,7 +172,7 @@ Sealed with `SATCHEL_SECRET` (AES-256-GCM) like v1, prefix `sat2_`. v1 credentia
 ### Per request
 
 1. Open the credential. Reject if invalid.
-2. Work out which spaces the call needs: the `space` argument, or for `satchel_handoff`, `satchel_list` and `satchel_inbox` without one, every space in the private manifest.
+2. Work out which spaces the call needs: the `space` argument, or for `satchel_handoff`, `satchel_list`, `satchel_recall` and `satchel_inbox` without one, every space in the private manifest.
 3. Open only those spaces, in parallel, each with its own target.
 4. Load each space's manifest and check the agent's grant (`memberId/agent`) and the member's role. A space where the member was removed fails closed for that space only.
 5. Answer, close every connection, keep nothing.
@@ -186,9 +186,12 @@ All existing tools gain an optional `space` argument (id or name). Without it, r
 | Tool | Change |
 | --- | --- |
 | `satchel_spaces` | New. Lists the spaces this agent can use, with their names, kinds and the agent's permissions in each. |
-| `satchel_handoff` | Returns one section per space: "Your context", then "Home (shared with Alex)". Unread messages addressed to this agent or member come first. |
-| `satchel_list`, `satchel_get` | Results carry `space`. Record ids are unique per space, so `get` takes the space too. |
-| `satchel_write` | `space` required for shared spaces. Rejects `sensitivity: "private"` there. New field `assignee` (threads). |
+| `satchel_handoff` | Returns one section per space: "Your context", then "Home (shared with Alex)". Unread messages come first, then a short standing profile (identity, timezone, tone, a few preferences) and the active thread, with the record ids behind decided items. It is not the whole space. Superseded and forgotten records are left out. |
+| `satchel_recall` | The current records in the named spaces most relevant to a query, best match first, with `space` on each. Private, superseded, and forgotten records are left out, and nothing crosses from another person's private Satchel. |
+| `satchel_list`, `satchel_get` | Results carry `space`. Record ids are unique per space, so `get` takes the space too. `list` is the current dump; recall is the lookup. |
+| `satchel_write` | `space` required for shared spaces. Rejects `sensitivity: "private"` there. New field `assignee` (threads). `supersedes` replaces current records in that same space only, including suggestions. |
+| `satchel_forget` | Previews, then soft-deletes, in one space (private unless `space` is set). A reader can't forget. Suggestions can be forgotten. |
+| `satchel_capture` | Optional `space`. Suggestions are written only in that space. Private-looking facts are dropped in a shared space, never copied from the private Satchel. |
 | `satchel_send_message` | Already built. Gains `space`; `to` may name a member or `all` there. |
 | `satchel_inbox`, `satchel_mark_read` | Already built. Gain `space`; without it, the inbox covers every space. |
 
@@ -215,7 +218,7 @@ Shared spaces have more writers and humans editing by hand, so conflicts are mor
 ## Migration and export
 
 - A shared space exports to the same file layout plus the `members` list in the manifest. `migrate()` already carries `messages/` and works on it unchanged.
-- Moving a shared space from Sheets to Postgres needs every member to be re-invited to the new store (the old Drive permissions don't carry over). The app walks the owner through it and re-points everyone's space list.
+- Moving a shared space from Sheets to Postgres is one step for the owner (manage page, or `moveSpaceToPostgres()`). Satchel creates a database login per other member and seals each into the old sheet's forwarding pointer under their memberId. A member's agent follows it on its next request, with their own login, and updates that member's space link. Members never re-join, and removing a member later drops their login (its name is kept as `dbRole` in the space's member list). Joining the old sheet after the move is refused with a note to ask the owner for a new invite.
 - Leaving a space never removes anything from your private space.
 
 ## Build order

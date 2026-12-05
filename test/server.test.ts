@@ -5,6 +5,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import {
   FakeSheetsClient,
   handleMcpRequest,
+  HANDOFF_MEMORY_LIMIT,
   handoffText,
   openCredential,
   Satchel,
@@ -13,6 +14,7 @@ import {
   StorageBusyError,
   USER,
   type HandlerDeps,
+  type MemoryRecord,
   type ThreadRecord,
 } from "../src/index.js";
 
@@ -76,7 +78,7 @@ describe("MCP server", () => {
     const client = await connect("grok");
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
-      "satchel_conflicts", "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_search", "satchel_send_message", "satchel_spaces", "satchel_wake_setup", "satchel_write",
+      "satchel_capture", "satchel_conflicts", "satchel_forget", "satchel_get", "satchel_handoff", "satchel_inbox", "satchel_list", "satchel_mark_read", "satchel_recall", "satchel_send_message", "satchel_spaces", "satchel_wake_setup", "satchel_write",
     ]);
   });
 
@@ -124,9 +126,73 @@ describe("MCP server", () => {
     expect(handoff).toContain("- Max $250/night");
     expect(handoff).toContain("Next step: Compare the two hotels");
     expect(handoff).toContain("- Vegetarian");
+    expect(handoff).toContain("standing profile");
     expect(handoff).not.toContain("Passport");
     const listed = JSON.parse(text(await client.callTool({ name: "satchel_list", arguments: {} })));
     expect(listed.map((r: { title: string }) => r.title).sort()).toEqual(["Japan trip", "Vegetarian"]);
+  });
+
+  it("gives the next agent the memories behind a decision, and hides them once they are private", async () => {
+    const { connect, text, owner, sheet } = await setup();
+    await owner.grant({ agent: "grok", read: ["preference", "thread", "memory"], write: ["thread", "memory"] });
+    const mem = await owner.write(
+      { type: "memory", kind: "episodic", title: "Kyoto ryokan", body: "Stayed in Gion in 2019 and would go back", observedAt: "2019-04-01T00:00:00.000Z" },
+      { agent: USER },
+    );
+    const noise = await owner.write({ type: "memory", title: "Grocery list", body: "Milk and rice" }, { agent: USER });
+    const secret = await owner.write({ type: "memory", title: "Passport scan", body: "secret-number-99", sensitivity: "private" }, { agent: USER });
+    if (mem.status !== "written" || noise.status !== "written" || secret.status !== "written") throw new Error("setup");
+    const trip = (await owner.list(USER, "thread"))[0] as ThreadRecord;
+    await owner.write(
+      { id: trip.id, type: "thread", addDecided: ["Stay in a ryokan"], cite: [{ item: "Stay in a ryokan", sources: [mem.record.id] }] },
+      { agent: USER, ifVersion: trip.version },
+    );
+
+    sheet.calls.read = 0;
+    const client = await connect("grok");
+    const handoff = text(await client.callTool({ name: "satchel_handoff", arguments: {} }));
+    expect(handoff).toContain(`Stay in a ryokan [${mem.record.id}]`);
+    expect(handoff).toContain("Kyoto ryokan");
+    expect(handoff).toContain("Gion");
+    expect(handoff).not.toContain("Grocery");
+    expect(handoff).not.toContain("Passport");
+    expect(handoff).not.toContain("secret-number-99");
+    expect(handoff).not.toContain(secret.record.id);
+    expect(sheet.calls.read).toBe(1);
+
+    await owner.write({ id: mem.record.id, type: "memory", sensitivity: "private" }, { agent: USER, ifVersion: 1 });
+    const after = text(await client.callTool({ name: "satchel_handoff", arguments: {} }));
+    expect(after).toContain("Stay in a ryokan");
+    expect(after).not.toContain(mem.record.id);
+    expect(after).not.toContain("Gion");
+    const seen = JSON.parse(text(await client.callTool({ name: "satchel_get", arguments: { id: trip.id } })));
+    expect(seen.citations).toBeUndefined();
+    expect((await owner.get(USER, trip.id) as ThreadRecord).citations?.["Stay in a ryokan"]).toEqual([mem.record.id]);
+  });
+
+  it("lets an agent attach sources when it writes a decision", async () => {
+    const { connect, text, trip, owner } = await setup();
+    await owner.grant({ agent: "grok", read: ["preference", "thread", "memory"], write: ["thread", "memory"] });
+    const client = await connect("grok");
+    const mem = JSON.parse(text(await client.callTool({
+      name: "satchel_write",
+      arguments: { type: "memory", title: "Hotel A review", body: "Quiet, near the station", kind: "episodic" },
+    })));
+    const wrote = JSON.parse(text(await client.callTool({
+      name: "satchel_write",
+      arguments: {
+        id: trip.id,
+        type: "thread",
+        ifVersion: 1,
+        addDecided: ["Hotel A"],
+        cite: [{ item: "Hotel A", sources: [mem.record.id] }],
+      },
+    })));
+    expect(wrote.status).toBe("written");
+    expect(wrote.record.citations).toEqual({ "Hotel A": [mem.record.id] });
+    const handoff = text(await client.callTool({ name: "satchel_handoff", arguments: {} }));
+    expect(handoff).toContain(`Hotel A [${mem.record.id}]`);
+    expect(handoff).toContain("Quiet, near the station");
   });
 
   it("writes back with version checks, attributed to the agent", async () => {
@@ -146,6 +212,83 @@ describe("MCP server", () => {
     })));
     expect(stale.status).toBe("conflict");
     expect(await owner.conflicts()).toHaveLength(1);
+  });
+
+  it("replaces a fact and forgets one only after a preview", async () => {
+    const { connect, text, owner } = await setup();
+    const client = await connect("grok");
+    const old = JSON.parse(text(await client.callTool({
+      name: "satchel_write",
+      arguments: { type: "thread", title: "Old hotel", body: "Hotel A", next: "Book A" },
+    })));
+    const next = JSON.parse(text(await client.callTool({
+      name: "satchel_write",
+      arguments: {
+        type: "thread",
+        title: "New hotel",
+        body: "Hotel B",
+        next: "Book B",
+        supersedes: [{ id: old.record.id, ifVersion: old.record.version }],
+      },
+    })));
+    expect(next.status).toBe("written");
+    const listed = JSON.parse(text(await client.callTool({ name: "satchel_list", arguments: { type: "thread" } })));
+    expect(listed.map((r: { title: string }) => r.title).sort()).toEqual(["Japan trip", "New hotel"]);
+    const hidden = JSON.parse(text(await client.callTool({ name: "satchel_get", arguments: { id: old.record.id } })));
+    expect(hidden.status).toBe("not-current");
+    expect(hidden.reason).toBe("superseded");
+    const past = JSON.parse(text(await client.callTool({ name: "satchel_get", arguments: { id: old.record.id, history: true } })));
+    expect(past.record.body).toBe("Hotel A");
+    expect(past.history).toBe(true);
+
+    const preview = JSON.parse(text(await client.callTool({ name: "satchel_forget", arguments: { query: "Hotel B" } })));
+    expect(preview.status).toBe("preview");
+    expect(preview.matches.map((m: { id: string }) => m.id)).toEqual([next.record.id]);
+    expect((await owner.list(USER, "thread")).map((r) => r.title)).toContain("New hotel");
+
+    const kept = JSON.parse(text(await client.callTool({ name: "satchel_forget", arguments: { query: "Passport", confirm: true } })));
+    expect(kept.matches).toEqual([]);
+    expect((await owner.list(USER)).map((r) => r.title)).toContain("Passport number");
+
+    const forgotten = JSON.parse(text(await client.callTool({
+      name: "satchel_forget",
+      arguments: { ids: [next.record.id], confirm: true, expected: [{ id: next.record.id, ifVersion: next.record.version }], idempotencyKey: "forget-hotel" },
+    })));
+    expect(forgotten.status).toBe("forgotten");
+    expect((await owner.list(USER, "thread")).map((r) => r.title)).not.toContain("New hotel");
+    expect(await owner.storage.get(next.record.id)).toMatchObject({ forgottenBy: "grok" });
+    const replay = JSON.parse(text(await client.callTool({
+      name: "satchel_forget",
+      arguments: { ids: [next.record.id], confirm: true, idempotencyKey: "forget-hotel" },
+    })));
+    expect(replay.status).toBe("replayed");
+    expect((await owner.storage.get(next.record.id))?.version).toBe(forgotten.matches[0].version);
+  });
+
+  it("captures suggested records and skips types the agent cannot write", async () => {
+    const { connect, text, owner } = await setup();
+    const client = await connect("grok");
+    const captured = JSON.parse(text(await client.callTool({
+      name: "satchel_capture",
+      arguments: { text: "Remember that the train leaves at 9. I prefer tea.", idempotencyKey: "cap-1" },
+    })));
+    expect(captured.note).toMatch(/confirmed/i);
+    expect(captured.suggested).toEqual([
+      expect.objectContaining({ title: "Train leaves at 9", type: "memory", status: "suggested", sensitivity: "normal" }),
+    ]);
+    expect(captured.suggested[0].quote).toContain("train leaves at 9");
+    expect(captured.skipped).toEqual([
+      expect.objectContaining({ title: "Prefers tea", reason: "No write grant for preference records" }),
+    ]);
+    const saved = (await owner.list(USER)).find((record) => record.title === "Train leaves at 9");
+    expect(saved?.status).toBe("suggested");
+    const again = JSON.parse(text(await client.callTool({
+      name: "satchel_capture",
+      arguments: { text: "Remember that the train leaves at 9.", idempotencyKey: "cap-1" },
+    })));
+    expect(again.suggested).toEqual([]);
+    expect(again.duplicates).toHaveLength(1);
+    expect((await owner.list(USER)).filter((record) => record.title === "Train leaves at 9")).toHaveLength(1);
   });
 
   it("refuses writes outside the agent's grant and unconfirmed confirmations", async () => {
@@ -241,13 +384,79 @@ describe("MCP server", () => {
   });
 });
 
+describe("recall", () => {
+  it("returns granted keyword matches and never private records", async () => {
+    const { connect, text, owner } = await setup();
+    await owner.write({ type: "memory", title: "Lisbon tram schedule", body: "Buy a viva viagem card" }, { agent: USER });
+    await owner.write({ type: "preference", title: "Window seat", body: "Always a window seat on flights" }, { agent: USER });
+    await owner.write({ type: "memory", title: "Trip notes", body: "Sat by the window once" }, { agent: USER });
+    const client = await connect("grok");
+
+    const seats = JSON.parse(text(await client.callTool({ name: "satchel_recall", arguments: { query: "window seat" } })));
+    expect(seats.results.map((hit: { record: { title: string } }) => hit.record.title)).toEqual(["Window seat"]);
+    expect(seats.results[0].score).toBe(1);
+    expect(text(await client.callTool({ name: "satchel_recall", arguments: { query: "passport" } }))).not.toContain("Passport");
+    // grok can read preferences and threads, not memories.
+    expect(JSON.parse(text(await client.callTool({ name: "satchel_recall", arguments: { query: "tram" } }))).results).toEqual([]);
+    expect((await owner.recall(USER, "tram")).map((hit) => hit.record.title)).toEqual(["Lisbon tram schedule"]);
+
+    const blank = await client.callTool({ name: "satchel_recall", arguments: { query: "   " } });
+    expect(blank.isError).toBe(true);
+  });
+});
+
 describe("handoff text", () => {
+  const stamp = { version: 1, status: "suggested" as const, sensitivity: "normal" as const, source: { agent: "user" }, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" };
+  const memory = (id: string, title: string, body: string, updatedAt: string): MemoryRecord => ({
+    ...stamp, id, type: "memory", kind: "episodic", title, body, updatedAt,
+  });
+
   it("flags stale observed prices", () => {
     const text = handoffText(
       [{ id: "1", type: "preference", title: "Hotel A price", body: "$240/night", version: 1, status: "suggested", sensitivity: "normal", source: { agent: "grok" }, observedAt: "2026-11-01T00:00:00Z", createdAt: "", updatedAt: "" }],
       { now: new Date("2026-12-03T00:00:00Z") },
     );
     expect(text).toContain("$240/night (as of 2026-11-01, may be stale)");
+  });
+
+  it("includes the records a decision cites and a bounded set of related memories", () => {
+    const memories = Array.from({ length: 8 }, (_, i) =>
+      memory(`hotel-${i}`, `Japan hotel note ${i}`, `ryokan detail ${i} ${"x".repeat(400)}`, `2026-01-${String(i + 1).padStart(2, "0")}T00:00:00.000Z`),
+    );
+    const cited = memory("budget-email", "Budget email", "The cap is two hundred", "2026-03-01T00:00:00.000Z");
+    const unrelated = memory("groceries", "Grocery list", "Milk and rice", "2026-04-01T00:00:00.000Z");
+    const secret: MemoryRecord = { ...memory("secret", "Passport scan", "secret-number-99", "2026-04-02T00:00:00.000Z"), sensitivity: "private" };
+    const budget = { ...stamp, id: "pref-budget", type: "preference" as const, title: "Hotel budget", body: "$250 a night" };
+    const thread: ThreadRecord = {
+      ...stamp, id: "trip", type: "thread", title: "Japan trip", body: "", decided: ["Max $250/night"], open: ["Hotel"], next: "Book",
+      citations: { "Max $250/night": [cited.id, budget.id, secret.id] },
+    };
+    const text = handoffText([thread, budget, ...memories, cited, unrelated, secret], { now: new Date("2026-12-03T00:00:00Z") });
+    expect(text).toContain(`Max $250/night [${cited.id}, ${budget.id}]`);
+    expect(text).toContain(`Hotel budget [${budget.id}]`);
+    expect(text).not.toContain(secret.id);
+    expect(text).not.toContain("secret-number-99");
+    expect(text).toContain("Budget email");
+    expect(text).toContain("The cap is two hundred");
+    expect(text).not.toContain("Grocery");
+    expect(text).toContain("hotel-7");
+    expect(text).not.toContain("hotel-0");
+    const shown = memories.filter((m) => text.includes(m.id));
+    expect(shown.length).toBeLessThan(memories.length);
+    expect(shown.length + 1).toBeLessThanOrEqual(HANDOFF_MEMORY_LIMIT);
+    expect(text).toContain("…");
+    expect(text).toContain("Open a bracketed id with satchel_get before you replace that item.");
+  });
+
+  it("returns a few recent memories when nothing is in progress", () => {
+    const memories = Array.from({ length: 8 }, (_, i) =>
+      memory(`note-${i}`, `Note ${i}`, "plain", `2026-02-${String(i + 1).padStart(2, "0")}T00:00:00.000Z`),
+    );
+    const text = handoffText(memories);
+    expect(text).toContain("Memories (open an id with satchel_get):");
+    expect(text).toContain("note-7");
+    expect(text).not.toContain("note-0");
+    expect(text.split("\n").filter((line) => line.startsWith("- note-"))).toHaveLength(HANDOFF_MEMORY_LIMIT);
   });
 });
 

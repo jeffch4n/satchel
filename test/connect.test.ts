@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   FakeSheetsClient,
+  MemoryAdapter,
   handleConnect,
   openCredential,
   Satchel,
@@ -182,6 +183,47 @@ describe("browser sign-in", () => {
     expect(await kid("dots")).toBeDefined();
   });
 
+  it("moves the Satchel to Postgres from the page, and old and new keys both reach it", async () => {
+    const { d, sheet } = deps();
+    const db = new MemoryAdapter();
+    const closed: string[] = [];
+    d.moveSettleMs = 0;
+    d.postgres = (url, schema) => ({ adapter: db, query: async () => undefined, close: async () => void closed.push(schema) });
+    const { session, page } = await connect(d, "?agents=muse,dots");
+    expect(page).toContain("Move to Postgres or Supabase");
+    const [oldKey] = keysIn(page);
+
+    const bad = await act(d, session, { action: "move", url: "mysql://nope" });
+    expect(bad.status).toBe(400);
+    const pw = await act(d, session, { action: "move", url: "postgresql://postgres:[YOUR-PASSWORD]@db.x.supabase.co:5432/postgres" });
+    expect(await pw.text()).toContain("in place of [YOUR-PASSWORD]");
+
+    const dbUrl = "postgresql://postgres:hunter2hunter2@db.abc.supabase.co:5432/postgres";
+    const moved = await act(d, session, { action: "move", url: dbUrl });
+    expect(moved.status).toBe(303);
+    expect(new URL(moved.headers.get("location")!, base).searchParams.get("done")).toContain("Moved 1 record");
+    expect(closed).toContain("satchel");
+
+    const after = await (await handleConnect(new Request(`${base}${moved.headers.get("location")}`, { headers: { cookie: session } }), d)).text();
+    expect(after).toContain("Postgres at db.abc.supabase.co");
+    expect(after).not.toContain("hunter2");
+    expect(after).not.toContain("Move to Postgres or Supabase");
+    // New keys go straight to the database; the old one still points at the sheet, which forwards.
+    const newKey = keysIn(after)[0];
+    expect(openCredential(newKey, key).storage.kind).toBe("postgres");
+    expect(openCredential(oldKey, key).storage.kind).toBe("google-sheets");
+    expect(openCredential(newKey, key).kid).toBe(openCredential(oldKey, key).kid);
+    expect((await new SheetsAdapter(sheet()!).getManifest())!.movedTo).toBeTruthy();
+
+    // Changes on the page now go to the database, not the frozen sheet.
+    await act(d, session, { action: "disconnect", agent: "dots" });
+    expect((await db.getManifest())!.grants.map((g) => g.agent)).toEqual(["muse"]);
+    expect((await new SheetsAdapter(sheet()!).getManifest())!.grants.map((g) => g.agent)).toEqual(["muse", "dots"]);
+    // Signing in again connects new agents in the database too.
+    await connect(d, "?agents=claude");
+    expect((await db.getManifest())!.grants.map((g) => g.agent)).toEqual(["muse", "claude"]);
+  });
+
   it("asks a signed-out visitor to sign in, and signs out", async () => {
     const { d } = deps();
     expect(await (await handleConnect(new Request(`${base}/api/connect/manage`), d)).text()).toContain("Sign in to manage");
@@ -327,5 +369,79 @@ describe("shared spaces in the browser", () => {
     const undone = await act(d, session, { action: "undo-event", recordId: created.record.id, version: "3" });
     expect(undone.status).toBe(303);
     expect((await satchel.storage.get(created.record.id))?.title).toBe("Aisle seat");
+  });
+
+  it("shows superseded and forgotten records and restores one", async () => {
+    const { d, sheet } = deps();
+    const { session } = await connect(d, "?agents=muse");
+    const satchel = new Satchel(new SheetsAdapter(sheet()!));
+    const created = await satchel.write({ type: "preference", title: "Window seat", body: "Always" }, { agent: USER });
+    if (created.status !== "written") throw new Error("expected written");
+    await satchel.forget({ ids: [created.record.id] }, { agent: USER, confirm: true });
+    expect((await satchel.list(USER)).map((r) => r.title)).not.toContain("Window seat");
+
+    const page = await (await handleConnect(new Request(`${base}/api/connect/manage`, { headers: { cookie: session } }), d)).text();
+    expect(page).toContain("No longer current");
+    expect(page).toContain("Window seat");
+    expect(page).toContain("Forgotten");
+    expect(page).toContain("Always");
+
+    const restored = await act(d, session, { action: "restore", recordId: created.record.id, version: "2" });
+    expect(restored.status).toBe(303);
+    expect(await satchel.get(USER, created.record.id)).toMatchObject({ title: "Window seat", body: "Always" });
+    expect(await satchel.list(USER, undefined, { include: "retired" })).toEqual([]);
+  });
+
+  it("confirms and dismisses captured suggestions in bulk", async () => {
+    const { d, sheet } = deps();
+    const { session } = await connect(d, "?agent=muse");
+    const satchel = new Satchel(new SheetsAdapter(sheet()!));
+    const manage = () => handleConnect(new Request(`${base}/api/connect/manage`, { headers: { cookie: session } }), d).then((res) => res.text());
+
+    const noted = await act(d, session, { action: "note", agent: "muse", text: "Remember that I prefer aisle seats." });
+    expect(noted.status).toBe(303);
+    expect(noted.headers.get("location")).toContain("suggestion");
+    let page = await manage();
+    expect(page).toContain("Suggestions to review");
+    expect(page).toContain("Prefers aisle seats");
+    expect(page).toContain("From the conversation:");
+    const [id] = [...page.matchAll(/name="ids" value="([^"]+)"/g)].map((match) => match[1]);
+    expect(id).toBeTruthy();
+
+    const confirmed = await handleConnect(
+      new Request(`${base}/api/connect/manage`, {
+        method: "POST",
+        headers: { cookie: session, origin: base },
+        body: new URLSearchParams([
+          ["action", "review-suggestions"],
+          ["decision", "confirm"],
+          ["ids", id],
+        ]),
+      }),
+      d,
+    );
+    expect(confirmed.status).toBe(303);
+    expect((await satchel.storage.get(id))?.status).toBe("confirmed");
+    expect(await manage()).not.toContain("Suggestions to review");
+
+    await act(d, session, { action: "note", agent: "muse", text: "I like jazz." });
+    page = await manage();
+    const [jazz] = [...page.matchAll(/name="ids" value="([^"]+)"/g)].map((match) => match[1]);
+    const dismissed = await handleConnect(
+      new Request(`${base}/api/connect/manage`, {
+        method: "POST",
+        headers: { cookie: session, origin: base },
+        body: new URLSearchParams([
+          ["action", "review-suggestions"],
+          ["decision", "dismiss"],
+          ["ids", jazz],
+          ["ids", id],
+        ]),
+      }),
+      d,
+    );
+    expect(dismissed.status).toBe(303);
+    expect(await satchel.storage.get(jazz)).toBeNull();
+    expect((await satchel.storage.get(id))?.status).toBe("confirmed");
   });
 });
