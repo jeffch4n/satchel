@@ -507,4 +507,37 @@ describe("shared spaces in the browser", () => {
       branch: "main",
     });
   });
+
+  it("saves preferences and memories inline via quick-add on /api/connect/manage", async () => {
+    const { d, sheet } = deps();
+    const { session } = await connect(d, "?agents=muse");
+    const satchel = new Satchel(new SheetsAdapter(sheet()!));
+
+    const prefRes = await act(d, session, { action: "quick-add", kind: "preference", text: "Prefer window seats" });
+    expect(prefRes.status).toBe(303);
+    expect(prefRes.headers.get("location")).toContain("#context");
+
+    const memRes = await act(d, session, { action: "quick-add", kind: "memory", text: "Flying to Tokyo in May" });
+    expect(memRes.status).toBe(303);
+
+    const prefs = await satchel.list(USER, "preference");
+    expect(prefs).toHaveLength(1);
+    expect(prefs[0]).toMatchObject({ title: "Prefer window seats", status: "confirmed", source: { agent: USER } });
+
+    const mems = await satchel.list(USER, "memory");
+    expect(mems).toHaveLength(1);
+    expect(mems[0]).toMatchObject({ title: "Flying to Tokyo in May", source: { agent: USER } });
+
+    const page = await (await handleConnect(new Request(`${base}/api/connect/manage`, { headers: { cookie: session } }), d)).text();
+    expect(page).toContain("Prefer window seats");
+    expect(page).toContain("Flying to Tokyo in May");
+    expect(page).toContain('data-tab="context"');
+    expect(page).toContain('data-reveal="');
+
+    // Empty text returns a notice without creating a record
+    const emptyRes = await act(d, session, { action: "quick-add", kind: "preference", text: "   " });
+    expect(emptyRes.status).toBe(303);
+    expect(emptyRes.headers.get("location")).toContain("notice=");
+    expect(await satchel.list(USER, "preference")).toHaveLength(1);
+  });
 });
