@@ -103,6 +103,21 @@ describe("browser sign-in", () => {
     expect((await satchel.list(USER))).toHaveLength(1);
   });
 
+  it("signing in again reuses the sheet and adds the new agents", async () => {
+    const { d, google, sheet } = deps();
+    const first = await start(d, "?agents=grok,muse");
+    await handleConnect(new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(first.state)}`, { headers: { cookie: first.cookie } }), d);
+    const again = await start(d, "?agents=dots,muse");
+    const res = await handleConnect(new Request(`${base}/api/connect/callback?code=good-code&state=${encodeURIComponent(again.state)}`, { headers: { cookie: again.cookie } }), d);
+    const page = await res.text();
+    expect(google.sheets.size).toBe(1);
+    const tokens = [...page.matchAll(/<code class="secret">(sat1_[A-Za-z0-9_-]+)<\/code>/g)].map((m) => m[1]);
+    expect(tokens.map((t) => openCredential(t, key).agent)).toEqual(["dots", "muse"]);
+    const satchel = new Satchel(new SheetsAdapter(sheet()!));
+    expect((await satchel.storage.getManifest())?.grants.map((g) => g.agent)).toEqual(["grok", "muse", "dots"]);
+    expect(await satchel.list(USER)).toHaveLength(1);
+  });
+
   it("rejects a callback without the matching cookie", async () => {
     const { d } = deps();
     const { state } = await start(d);

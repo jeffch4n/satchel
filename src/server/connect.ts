@@ -288,35 +288,38 @@ async function finishJoin(req: Request, deps: ConnectDeps): Promise<Response> {
 }
 
 /**
- * Find or create the user's private Satchel sheet. Shows connectors only when
- * it was just created (or on a plain connect, where the user asked for them).
+ * Find or create the user's private Satchel sheet. On a plain connect
+ * (`connect` true) the requested agents are granted access, keeping any
+ * existing grant, and a connector is shown for each; otherwise connectors are
+ * shown only when the sheet was just created.
  */
 async function setUpPrivate(
   google: GoogleSession,
   agents: string[],
   deps: ConnectDeps,
-  alwaysNew: boolean,
+  connect: boolean,
 ): Promise<{ spreadsheetId: string; connectors: string }> {
-  const existing = alwaysNew ? null : await google.findPrivateSheet();
-  if (existing) {
-    const satchel = new Satchel(google.openSheet(existing));
-    await satchel.init();
-    return { spreadsheetId: existing, connectors: "" };
-  }
-  const spreadsheetId = await google.createSheet("Satchel", "private");
+  const existing = await google.findPrivateSheet();
+  const spreadsheetId = existing ?? (await google.createSheet("Satchel", "private"));
   const satchel = new Satchel(google.openSheet(spreadsheetId));
   await satchel.init();
-  for (const agent of agents) await satchel.grant({ agent, read: [...DEFAULT_GRANT.read], write: [...DEFAULT_GRANT.write] });
-  await satchel.write(
-    {
-      type: "thread",
-      title: "Try Satchel",
-      decided: ["Satchel is set up in my own Google Sheet"],
-      open: ["Does context carry between my assistants?"],
-      next: "Add something here from one assistant, then ask another one about it",
-    },
-    { agent: USER },
-  );
+  if (existing && !connect) return { spreadsheetId, connectors: "" };
+  const granted = new Set((await satchel.storage.getManifest())?.grants.map((g) => g.agent) ?? []);
+  for (const agent of agents) {
+    if (!granted.has(agent)) await satchel.grant({ agent, read: [...DEFAULT_GRANT.read], write: [...DEFAULT_GRANT.write] });
+  }
+  if (!existing) {
+    await satchel.write(
+      {
+        type: "thread",
+        title: "Try Satchel",
+        decided: ["Satchel is set up in my own Google Sheet"],
+        open: ["Does context carry between my assistants?"],
+        next: "Add something here from one assistant, then ask another one about it",
+      },
+      { agent: USER },
+    );
+  }
   const endpoint = `${deps.baseUrl}/api/mcp`;
   const rows = agents
     .map((agent) => {
