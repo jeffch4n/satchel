@@ -1,5 +1,6 @@
 import { BlockList, isIP } from "node:net";
 import { lookup } from "node:dns/promises";
+import https from "node:https";
 import { monotonicFactory } from "ulid";
 import { addressedTo, ALL_AGENTS, memberOf, USER, ValidationError, type Satchel } from "../core/satchel.js";
 import type { MessageRecord, WakeEndpoint } from "../core/types.js";
@@ -120,7 +121,7 @@ async function readLimitedJson(res: Response): Promise<unknown> {
  * Only public HTTPS endpoints: no credentials in the URL, no localhost, no
  * private, link-local or metadata addresses, checked again on every delivery.
  */
-export async function checkWakeUrl(raw: string, resolve = defaultResolve): Promise<URL> {
+async function resolveAndCheckWakeUrl(raw: string, resolve = defaultResolve): Promise<{ url: URL; addresses: string[] }> {
   let url: URL;
   try {
     url = new URL(raw);
@@ -140,7 +141,11 @@ export async function checkWakeUrl(raw: string, resolve = defaultResolve): Promi
     throw new ValidationError(`Can't resolve ${host}`);
   }
   if (!addresses.length || addresses.some(isPrivateAddress)) throw new ValidationError("The wake-up URL must be a public address");
-  return url;
+  return { url, addresses };
+}
+
+export async function checkWakeUrl(raw: string, resolve = defaultResolve): Promise<URL> {
+  return (await resolveAndCheckWakeUrl(raw, resolve)).url;
 }
 
 async function grantOf(satchel: Satchel, agent: string) {
@@ -228,13 +233,72 @@ async function endpointFromCard(cardUrl: string, want: A2AVersion | undefined, d
   return pick;
 }
 
-async function timedFetch(deps: WakeDeps, url: string, init: RequestInit): Promise<Response> {
-  await checkWakeUrl(url, deps.resolve); // again at use: DNS may have changed since registration
-  return (deps.fetch ?? fetch)(url, {
-    ...init,
-    redirect: "error",
-    signal: AbortSignal.timeout(deps.timeoutMs ?? WAKE_TIMEOUT_MS),
+/** Pinned HTTPS request using the already-validated IP (prevents TOCTOU DNS rebinding). */
+function pinnedHttpsFetch(url: URL, ip: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const family = isIP(ip) === 6 ? 6 : 4;
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      url,
+      {
+        method: init.method ?? "GET",
+        headers: init.headers as Record<string, string> | undefined,
+        timeout: timeoutMs,
+        lookup: (_hostname, opts, cb) => {
+          if (typeof opts === "object" && opts && "all" in opts && opts.all) {
+            (cb as (err: null, addrs: { address: string; family: number }[]) => void)(null, [{ address: ip, family }]);
+          } else {
+            (cb as (err: null, address: string, family: number) => void)(null, ip, family);
+          }
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 500;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          reject(new ValidationError("Wake-up endpoints cannot redirect"));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.byteLength;
+          if (total > MAX_WAKE_RESPONSE_BYTES) {
+            res.destroy();
+            reject(new ValidationError("Wake-up response is too large"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (typeof v === "string") headers.set(k, v);
+            else if (Array.isArray(v)) headers.set(k, v.join(", "));
+          }
+          const body = Buffer.concat(chunks);
+          resolve(new Response(status === 204 || status === 304 ? null : body, { status, headers }));
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error("Wake-up timed out")));
+    req.on("error", reject);
+    if (typeof init.body === "string") req.write(init.body);
+    req.end();
   });
+}
+
+async function timedFetch(deps: WakeDeps, url: string, init: RequestInit): Promise<Response> {
+  const { url: parsed, addresses } = await resolveAndCheckWakeUrl(url, deps.resolve);
+  const timeoutMs = deps.timeoutMs ?? WAKE_TIMEOUT_MS;
+  if (deps.fetch) {
+    return deps.fetch(url, {
+      ...init,
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  }
+  return pinnedHttpsFetch(parsed, addresses[0], init, timeoutMs);
 }
 
 /** The agents a message should wake: its recipient, or every agent for "*", never the sender. */

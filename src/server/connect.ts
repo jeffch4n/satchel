@@ -50,8 +50,10 @@ export interface GoogleSession {
   openSheet(spreadsheetId: string): StorageAdapter;
   /** The user's private Satchel sheet, if this app created one for them. */
   findPrivateSheet(): Promise<string | null>;
-  /** Share a sheet as an editor; Google emails them with `message`. */
-  share(spreadsheetId: string, email: string, message: string): Promise<void>;
+  /** Share a sheet as writer or reader; Google emails them with `message`. */
+  share(spreadsheetId: string, email: string, message: string, role?: "writer" | "reader"): Promise<void>;
+  /** Revoke a user's Google Drive permission on a shared sheet by email, if present. */
+  unshare?(spreadsheetId: string, email: string): Promise<void>;
 }
 
 export interface ConnectDeps {
@@ -97,11 +99,23 @@ export function connectDepsFromEnv(env: Record<string, string | undefined> = pro
         const res = await drive(`files?q=${q}&orderBy=createdTime&fields=files(id)&pageSize=1`);
         return ((res.files as { id: string }[] | undefined) ?? [])[0]?.id ?? null;
       },
-      share: async (id, email, message) => {
+      share: async (id, email, message, role = "writer") => {
         await drive(`files/${id}/permissions?sendNotificationEmail=true&emailMessage=${encodeURIComponent(message)}`, {
           method: "POST",
-          body: JSON.stringify({ type: "user", role: "writer", emailAddress: email }),
+          body: JSON.stringify({ type: "user", role, emailAddress: email }),
         });
+      },
+      unshare: async (id, email) => {
+        const list = await drive(`files/${id}/permissions?fields=permissions(id,emailAddress)`);
+        const perms = (list.permissions as { id: string; emailAddress?: string }[] | undefined) ?? [];
+        const match = perms.find((p) => p.emailAddress?.toLowerCase() === email.toLowerCase());
+        if (match) {
+          const res = await fetch(`https://www.googleapis.com/drive/v3/files/${id}/permissions/${match.id}`, {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${accessToken}` },
+          });
+          if (!res.ok && res.status !== 404) throw new Error(`Google Drive unshare failed (${res.status})`);
+        }
       },
     };
   };
@@ -129,8 +143,8 @@ export function connectDepsFromEnv(env: Record<string, string | undefined> = pro
 type OAuthState =
   | { nonce: string; exp: number; action: "connect"; agents: string[] }
   | { nonce: string; exp: number; action: "manage" }
-  | { nonce: string; exp: number; action: "create-space"; spaceName: string; yourName: string; invite: string[] }
-  | { nonce: string; exp: number; action: "join"; spaceId: string; yourName: string };
+  | { nonce: string; exp: number; action: "create-space"; spaceName: string; yourName: string; invite: string[]; role: "editor" | "reader" }
+  | { nonce: string; exp: number; action: "join"; spaceId: string; yourName: string; role: "editor" | "reader" };
 
 /** Carries a signed-in session from the Picker page to the join step. Sealed; expires in 10 minutes. */
 interface JoinTicket {
@@ -138,6 +152,7 @@ interface JoinTicket {
   privateSheetId: string;
   spaceId: string;
   yourName: string;
+  role?: "editor" | "reader";
   exp: number;
 }
 
@@ -203,9 +218,13 @@ export async function handleConnect(req: Request, deps: ConnectDeps): Promise<Re
   try {
     if (path.endsWith("/callback")) return await callback(req, url, deps, redirectUri);
     if (path.endsWith("/manage")) return req.method === "POST" ? await manageAction(req, deps) : await manage(req, url, deps);
-    if (path.endsWith("/space")) return spaceForm();
+    if (path.endsWith("/space")) return spaceForm({ signedIn: Boolean(readSession(req, deps)) });
     if (path.endsWith("/join") && req.method === "POST") return await finishJoin(req, deps);
     if (path.endsWith("/join") && !url.searchParams.get("name")) return joinForm(url);
+    if (path.endsWith("/connect") && url.searchParams.get("action") === "create-space") {
+      const existingSession = readSession(req, deps);
+      if (existingSession) return await createSpaceWithSession(existingSession, url, deps);
+    }
     if (path.endsWith("/connect") && !url.searchParams.has("action") && !agentsFrom(url.searchParams).length) {
       if (readSession(req, deps)) return redirect("/api/connect/manage");
       return pickerPage(url.searchParams.has("agent") || url.searchParams.has("other") ? "Pick at least one assistant." : "");
@@ -226,18 +245,19 @@ function startSignIn(url: URL, deps: ConnectDeps, redirectUri: string): Response
     const spaceName = clean(url.searchParams.get("space"));
     const yourName = clean(url.searchParams.get("name"));
     const inviteRaw = url.searchParams.get("invite") ?? "";
+    const role: "editor" | "reader" = url.searchParams.get("role") === "reader" ? "reader" : "editor";
     const invite = inviteRaw.split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter(Boolean);
     if (!spaceName || !yourName) {
-      return spaceForm({ space: spaceName, name: yourName, invite: inviteRaw, error: "Name the space and yourself." }, 400);
+      return spaceForm({ space: spaceName, name: yourName, invite: inviteRaw, role, error: "Name the space and yourself." }, 400);
     }
     const bad = invite.filter((e) => !EMAIL.test(e));
     if (bad.length || invite.length > 10) {
       return spaceForm(
-        { space: spaceName, name: yourName, invite: inviteRaw, error: "Check the email addresses (up to 10, separated by commas)." },
+        { space: spaceName, name: yourName, invite: inviteRaw, role, error: "Check the email addresses (up to 10, separated by commas)." },
         400,
       );
     }
-    state = { nonce, exp, action, spaceName, yourName, invite: [...new Set(invite)] };
+    state = { nonce, exp, action, spaceName, yourName, invite: [...new Set(invite)], role };
   } else if (action === "join") {
     const rawSpace = (url.searchParams.get("space") ?? "").trim();
     const extracted = (() => {
@@ -249,11 +269,12 @@ function startSignIn(url: URL, deps: ConnectDeps, redirectUri: string): Response
     })();
     const spaceId = extracted;
     const yourName = clean(url.searchParams.get("name"));
+    const role: "editor" | "reader" = url.searchParams.get("role") === "reader" ? "reader" : "editor";
     if (!SHEET_ID.test(spaceId) || !yourName) {
       return html(`<h1>This invite link is incomplete</h1><p>Paste the full invite link from the person who invited you, or ask them to send it again.</p><p><a href="/api/connect/join">Try again</a></p>`, 400);
     }
     if (!deps.picker) return html(`<h1>Joining isn't set up on this server</h1><p>Set GOOGLE_API_KEY and GOOGLE_APP_ID.</p>`, 500);
-    state = { nonce, exp, action, spaceId, yourName };
+    state = { nonce, exp, action, spaceId, yourName, role };
   } else if (action === "manage") {
     state = { nonce, exp, action };
   } else {
@@ -267,6 +288,70 @@ function startSignIn(url: URL, deps: ConnectDeps, redirectUri: string): Response
       "cache-control": "no-store",
     },
   });
+}
+
+async function finishCreateSpace(
+  google: GoogleSession,
+  privateId: string,
+  opts: { spaceName: string; yourName: string; invite: string[]; role: "editor" | "reader" },
+  deps: ConnectDeps,
+  cookies: string[],
+  connectors: string,
+): Promise<Response> {
+  const priv = new Satchel(google.openSheet(privateId));
+  const sheetId = await google.createSheet(`Satchel: ${opts.spaceName}`, "shared");
+  const link = await createSpace({
+    priv,
+    key: deps.key,
+    spaceName: opts.spaceName,
+    yourName: opts.yourName,
+    space: { adapter: google.openSheet(sheetId), target: { kind: "google-sheets", spreadsheetId: sheetId, refreshToken: google.refreshToken } },
+  });
+  const roleQ = opts.role === "reader" ? "&role=reader" : "";
+  const joinUrl = `${deps.baseUrl}/api/connect/join?space=${encodeURIComponent(sheetId)}&title=${encodeURIComponent(opts.spaceName)}&from=${encodeURIComponent(opts.yourName)}${roleQ}`;
+  const driveRole = opts.role === "reader" ? "reader" : "writer";
+  const failed: string[] = [];
+  for (const email of opts.invite) {
+    const message = `${opts.yourName} invited you to "${opts.spaceName}", a Satchel shared space where your AI assistants can work together. To join, open ${joinUrl}`;
+    await google.share(sheetId, email, message, driveRole).catch(() => failed.push(email));
+  }
+  const invited = opts.invite.filter((e) => !failed.includes(e));
+  return html(
+    `<h1>${esc(link.name)} is ready</h1>
+     <p>It lives in <a href="https://docs.google.com/spreadsheets/d/${esc(sheetId)}" target="_blank" rel="noopener">a sheet in your Drive</a>. Your assistants can use it now: ask one to leave a message there.</p>
+     ${invited.length ? `<div class="callout ok"><p>Google emailed an invite (${esc(opts.role)}) to ${invited.map(esc).join(", ")}.</p></div>` : ""}
+     ${failed.length ? `<div class="callout warn"><p>Couldn't share with ${failed.map(esc).join(", ")}. Share the sheet with them in Google Drive, then send them the link below.</p></div>` : ""}
+     ${field("Join link (send it to anyone you shared the sheet with)", joinUrl)}
+     ${connectors}
+     <p><a href="/api/connect/manage">Back to your Satchel</a></p>`,
+    200,
+    cookies,
+  );
+}
+
+async function createSpaceWithSession(session: Session, url: URL, deps: ConnectDeps): Promise<Response> {
+  const spaceName = clean(url.searchParams.get("space"));
+  const yourName = clean(url.searchParams.get("name"));
+  const inviteRaw = url.searchParams.get("invite") ?? "";
+  const role: "editor" | "reader" = url.searchParams.get("role") === "reader" ? "reader" : "editor";
+  const invite = inviteRaw.split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter(Boolean);
+  if (!spaceName || !yourName) {
+    return spaceForm({ space: spaceName, name: yourName, invite: inviteRaw, role, signedIn: true, error: "Name the space and yourself." }, 400);
+  }
+  const bad = invite.filter((e) => !EMAIL.test(e));
+  if (bad.length || invite.length > 10) {
+    return spaceForm(
+      { space: spaceName, name: yourName, invite: inviteRaw, role, signedIn: true, error: "Check the email addresses (up to 10, separated by commas)." },
+      400,
+    );
+  }
+  let google: GoogleSession;
+  try {
+    google = await deps.googleFromRefresh(session.refreshToken);
+  } catch {
+    return startSignIn(url, deps, `${deps.baseUrl}/api/connect/callback`);
+  }
+  return finishCreateSpace(google, session.spreadsheetId, { spaceName, yourName, invite: [...new Set(invite)], role }, deps, [], "");
 }
 
 async function callback(req: Request, url: URL, deps: ConnectDeps, redirectUri: string): Promise<Response> {
@@ -299,38 +384,12 @@ async function callback(req: Request, url: URL, deps: ConnectDeps, redirectUri: 
     : "";
 
   if (state.action === "create-space") {
-    const priv = new Satchel(google.openSheet(privateId));
-    const sheetId = await google.createSheet(`Satchel: ${state.spaceName}`, "shared");
-    const link = await createSpace({
-      priv,
-      key: deps.key,
-      spaceName: state.spaceName,
-      yourName: state.yourName,
-      space: { adapter: google.openSheet(sheetId), target: { kind: "google-sheets", spreadsheetId: sheetId, refreshToken: google.refreshToken } },
-    });
-    const joinUrl = `${deps.baseUrl}/api/connect/join?space=${encodeURIComponent(sheetId)}&title=${encodeURIComponent(state.spaceName)}&from=${encodeURIComponent(state.yourName)}`;
-    const failed: string[] = [];
-    for (const email of state.invite) {
-      const message = `${state.yourName} invited you to "${state.spaceName}", a Satchel shared space where your AI assistants can work together. To join, open ${joinUrl}`;
-      await google.share(sheetId, email, message).catch(() => failed.push(email));
-    }
-    const invited = state.invite.filter((e) => !failed.includes(e));
-    return html(
-      `<h1>${esc(link.name)} is ready</h1>
-       <p>It lives in <a href="https://docs.google.com/spreadsheets/d/${esc(sheetId)}" target="_blank" rel="noopener">a sheet in your Drive</a>. Your assistants can use it now: ask one to leave a message there.</p>
-       ${invited.length ? `<div class="callout ok"><p>Google emailed an invite to ${invited.map(esc).join(", ")}.</p></div>` : ""}
-       ${failed.length ? `<div class="callout warn"><p>Couldn't share with ${failed.map(esc).join(", ")}. Share the sheet with them in Google Drive, then send them the link below.</p></div>` : ""}
-       ${field("Join link (send it to anyone you shared the sheet with)", joinUrl)}
-       ${connectors}
-       <p><a href="/api/connect/manage">Back to your Satchel</a></p>`,
-      200,
-      [...clearCookie, session],
-    );
+    return finishCreateSpace(google, privateId, state, deps, [...clearCookie, session], connectors);
   }
 
   // Join: the invitee picks the shared sheet in the Google Picker, which grants this app access to that one file.
   const ticket = sealJson(
-    { refreshToken: google.refreshToken, privateSheetId: privateId, spaceId: state.spaceId, yourName: state.yourName, exp: Date.now() + STATE_TTL_MS } satisfies JoinTicket,
+    { refreshToken: google.refreshToken, privateSheetId: privateId, spaceId: state.spaceId, yourName: state.yourName, role: state.role, exp: Date.now() + STATE_TTL_MS } satisfies JoinTicket,
     deps.key,
     TICKET_PREFIX,
   );
@@ -356,6 +415,7 @@ async function finishJoin(req: Request, deps: ConnectDeps): Promise<Response> {
     priv,
     key: deps.key,
     yourName: ticket.yourName,
+    role: ticket.role,
     space: { adapter: google.openSheet(picked), target: { kind: "google-sheets", spreadsheetId: picked, refreshToken: ticket.refreshToken } },
   });
   const members = ((await google.openSheet(picked).getManifest())?.members ?? []).map((m) => m.name);
@@ -538,45 +598,143 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
   const sheetUrl = `https://docs.google.com/spreadsheets/d/${esc(session.spreadsheetId)}`;
   const connected = manifest.grants.map((g) => g.agent);
 
-  // Shared spaces section
+  // Shared spaces section (with members & owner remove controls)
   const spaces = manifest.spaces ?? [];
-  const spacesHtml = spaces.length
-    ? `<div class="card">${spaces
-        .map((sp) => {
-          const target = openTarget(sp.target, deps.key);
-          const joinUrl =
-            target?.kind === "google-sheets"
-              ? `${deps.baseUrl}/api/connect/join?space=${encodeURIComponent(target.spreadsheetId)}&title=${encodeURIComponent(sp.name)}`
-              : "";
-          return `<div class="space-row">
-            <div>
-              <strong>${esc(sp.name)}</strong> <span class="badge">${esc(sp.id)}</span>
-              ${joinUrl ? `<div style="margin-top:6px">${field("Invite link", joinUrl)}</div>` : ""}
-            </div>
-            <details class="more"><summary>Leave space</summary>
-              <form method="post" action="/api/connect/manage">
-                <input type="hidden" name="action" value="leave-space">
-                <input type="hidden" name="spaceId" value="${esc(sp.id)}">
-                <p class="small">Disconnects your assistants from ${esc(sp.name)}. Your own private Satchel is untouched.</p>
-                <button class="danger">Leave ${esc(sp.name)}</button>
-              </form>
-            </details>
-          </div>`;
-        })
-        .join("")}</div>`
+  const spaceRows = await Promise.all(
+    spaces.map(async (sp) => {
+      const target = openTarget(sp.target, deps.key);
+      const joinUrl =
+        target?.kind === "google-sheets"
+          ? `${deps.baseUrl}/api/connect/join?space=${encodeURIComponent(target.spreadsheetId)}&title=${encodeURIComponent(sp.name)}`
+          : "";
+      let membersHtml = "";
+      let isOwner = false;
+      if (target?.kind === "google-sheets") {
+        try {
+          const sm = await google.openSheet(target.spreadsheetId).getManifest();
+          const meId = manifest.owner?.memberId;
+          const members = sm?.members ?? [];
+          isOwner = Boolean(meId && members.some((m) => m.memberId === meId && m.role === "owner"));
+          if (members.length) {
+            membersHtml = `<div class="small" style="margin-top:6px">Members: ${members
+              .map((m) => {
+                const label = `${esc(m.name)} (${esc(m.role)})`;
+                if (!isOwner || m.memberId === meId) return label;
+                return `${label} <details class="more" style="display:inline-block;margin:0 0 0 6px"><summary>Remove</summary>
+                  <form method="post" action="/api/connect/manage" style="margin-top:6px">
+                    <input type="hidden" name="action" value="remove-member">
+                    <input type="hidden" name="spaceId" value="${esc(sp.id)}">
+                    <input type="hidden" name="memberId" value="${esc(m.memberId)}">
+                    <input type="email" name="email" placeholder="Optional: their Google email to also revoke Drive access">
+                    <button class="danger" style="margin-top:6px">Remove ${esc(m.name)}</button>
+                  </form>
+                </details>`;
+              })
+              .join(" · ")}</div>`;
+          }
+        } catch {
+          // Space sheet temporarily unreachable; still render the link & leave button.
+        }
+      }
+      return `<div class="space-row">
+        <div style="flex:1;min-width:220px">
+          <strong>${esc(sp.name)}</strong> <span class="badge">${esc(sp.id)}</span>
+          ${membersHtml}
+          ${joinUrl ? `<div style="margin-top:6px">${field("Invite link", joinUrl)}</div>` : ""}
+        </div>
+        ${
+          !isOwner
+            ? `<details class="more"><summary>Leave space</summary>
+                <form method="post" action="/api/connect/manage">
+                  <input type="hidden" name="action" value="leave-space">
+                  <input type="hidden" name="spaceId" value="${esc(sp.id)}">
+                  <p class="small">Disconnects your assistants from ${esc(sp.name)}. Your own private Satchel is untouched.</p>
+                  <button class="danger">Leave ${esc(sp.name)}</button>
+                </form>
+              </details>`
+            : ""
+        }
+      </div>`;
+    }),
+  );
+  const spacesHtml = spaceRows.length
+    ? `<div class="card">${spaceRows.join("")}</div>`
     : `<p class="muted">No shared spaces yet. <a href="/api/connect/space">Create one</a> or <a href="/api/connect/join">join with an invite link</a>.</p>`;
 
-  // Conflicts + active context preview
+  // Conflicts with 1-click inline resolution
   const conflictsHtml = openConflicts.length
     ? `<div class="callout warn">
-        <p><strong>${openConflicts.length} unresolved conflict${openConflicts.length > 1 ? "s" : ""}</strong> — two assistants edited the same record at once. Both versions were kept:</p>
-        <ul>${openConflicts
+        <p><strong>${openConflicts.length} unresolved conflict${openConflicts.length > 1 ? "s" : ""}</strong> — two edits raced on the same record. Choose which version to keep:</p>
+        ${openConflicts
           .slice(0, 5)
-          .map((c) => `<li><strong>${esc(c.proposed.title)}</strong> (proposed by ${esc(c.agent)} ${esc(relativeTime(c.at))})</li>`)
-          .join("")}</ul>
-        <p class="small"><a href="${sheetUrl}" target="_blank" rel="noopener">Open your sheet</a> to review or ask an assistant to call <code>satchel_conflicts</code>.</p>
+          .map(
+            (c) => `<div class="card" style="margin:10px 0">
+              <p><strong>${esc(c.proposed.title)}</strong> <span class="small">(${esc(c.agent)} · ${esc(relativeTime(c.at))})</span></p>
+              <p class="small"><strong>Current:</strong> ${esc(c.current?.title ?? "(deleted)")}${c.current?.body ? ` — ${esc(c.current.body.slice(0, 140))}` : ""}</p>
+              <p class="small"><strong>Proposed:</strong> ${esc(c.proposed.title)}${c.proposed.body ? ` — ${esc(c.proposed.body.slice(0, 140))}` : ""}</p>
+              <div class="actions" style="margin-top:10px;padding-top:10px">
+                <form method="post" action="/api/connect/manage">
+                  <input type="hidden" name="action" value="resolve-conflict">
+                  <input type="hidden" name="recordId" value="${esc(c.proposed.id)}">
+                  <input type="hidden" name="choice" value="current">
+                  <button class="secondary">Keep current</button>
+                </form>
+                <form method="post" action="/api/connect/manage">
+                  <input type="hidden" name="action" value="resolve-conflict">
+                  <input type="hidden" name="recordId" value="${esc(c.proposed.id)}">
+                  <input type="hidden" name="choice" value="proposed">
+                  <input type="hidden" name="conflictAt" value="${esc(c.at)}">
+                  <button>Accept proposed</button>
+                </form>
+              </div>
+            </div>`,
+          )
+          .join("")}
       </div>`
     : "";
+
+  // Guided "First sync" check on welcome or before any assistant has written
+  const firstSyncHtml =
+    url.searchParams.get("welcome") || (manifest.grants.length > 0 && lastSeen.size === 0)
+      ? `<div class="card">
+          <h3>Test your first sync</h3>
+          <p class="small">After pasting your key into an assistant, send this prompt to confirm it can reach Satchel:</p>
+          ${field("Test prompt", "Check Satchel and save a preference that I prefer aisle seats.")}
+          <div class="primary-row" style="margin-top:12px">
+            <a href="/api/connect/manage"><button type="button" class="secondary">Check if it worked</button></a>
+            ${lastSeen.size > 0 ? `<span class="badge ok">Connected ✓</span>` : `<span class="small">Waiting for first write from an assistant…</span>`}
+          </div>
+        </div>`
+      : "";
+
+  // Recent activity with 1-click Undo
+  const recentEvents = [...log]
+    .filter((e) => (e.action === "create" || e.action === "update") && e.record && e.recordType !== "message")
+    .slice(-8)
+    .reverse();
+  const activityHtml = recentEvents.length
+    ? `<div class="card">${recentEvents
+        .map(
+          (e) => `<div class="space-row">
+            <div>
+              <strong>${esc(e.record!.title)}</strong>
+              <span class="badge">${esc(e.agent)}</span>
+              <span class="small"> ${esc(e.action)}d ${esc(relativeTime(e.at))} (v${e.version})</span>
+            </div>
+            ${
+              e.version > 1
+                ? `<form method="post" action="/api/connect/manage" style="margin:0">
+                    <input type="hidden" name="action" value="undo-event">
+                    <input type="hidden" name="recordId" value="${esc(e.recordId)}">
+                    <input type="hidden" name="version" value="${e.version}">
+                    <button class="secondary" style="padding:4px 10px;font-size:13px">Undo</button>
+                  </form>`
+                : ""
+            }
+          </div>`,
+        )
+        .join("")}</div>`
+    : `<p class="muted">No recent writes yet.</p>`;
 
   const threads: ThreadRecord[] = [];
   for (const r of allRecords) {
@@ -610,6 +768,7 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
      ${okMsg ? `<div class="callout ok"><p>${esc(okMsg)}</p></div>` : ""}
      ${notice ? `<div class="callout warn"><p>${esc(notice)}</p></div>` : ""}
      ${conflictsHtml}
+     ${firstSyncHtml}
      <h2>Your assistants</h2>
      ${cards.length ? cards.join("") : `<p class="muted">No assistants connected yet. Add one below.</p>`}
      <h2>Shared spaces</h2>
@@ -617,6 +776,8 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
      <p class="small"><a href="/api/connect/space">Create a shared space</a> · <a href="/api/connect/join">Join with an invite link</a></p>
      <h2>Active context</h2>
      ${contextHtml}
+     <h2>Recent activity</h2>
+     ${activityHtml}
      <h2>Add an assistant</h2>
      <form method="post" action="/api/connect/manage" class="card">
        <input type="hidden" name="action" value="add">
@@ -672,6 +833,81 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
     });
     return back({ ok: `Left "${link.name}". Your private Satchel is untouched.` });
   }
+  if (action === "remove-member") {
+    const spaceId = String(form.get("spaceId") ?? "");
+    const memberId = String(form.get("memberId") ?? "");
+    const email = clean(String(form.get("email") ?? ""), 120);
+    const link = (manifest.spaces ?? []).find((s) => s.id === spaceId);
+    if (!link) return back({ notice: "That shared space isn't linked anymore." });
+    const target = openTarget(link.target, deps.key);
+    if (target?.kind !== "google-sheets") return back({ notice: "Member removal here supports Google Sheets spaces." });
+    const shared = new Satchel(google.openSheet(target.spreadsheetId));
+    await shared.removeMember(memberId);
+    let driveNote = "";
+    if (email && EMAIL.test(email) && google.unshare) {
+      await google.unshare(target.spreadsheetId, email).catch(() => {
+        driveNote = " (Couldn't revoke Google Drive sharing automatically — remove them in Drive too.)";
+      });
+    }
+    return back({ ok: `Removed member from "${link.name}".${driveNote}` });
+  }
+  if (action === "resolve-conflict") {
+    const recordId = String(form.get("recordId") ?? "");
+    const choice = String(form.get("choice") ?? "");
+    const conflictAt = String(form.get("conflictAt") ?? "");
+    const current = await satchel.storage.get(recordId);
+    if (choice === "current") {
+      if (!current || current.type === "message") return back({ notice: "Conflict is already resolved." });
+      await satchel.write({ id: current.id, type: current.type, title: current.title }, { agent: USER, ifVersion: current.version });
+      return back({ ok: `Kept current version of "${current.title}".` });
+    }
+    if (choice === "proposed") {
+      const open = await satchel.conflicts();
+      const match = open.find((c) => c.proposed.id === recordId && (!conflictAt || c.at === conflictAt));
+      if (!match || match.proposed.type === "message") return back({ notice: "Conflict is already resolved." });
+      const p = match.proposed;
+      await satchel.write(
+        {
+          id: p.id,
+          type: p.type,
+          title: p.title,
+          body: p.body,
+          status: p.status,
+          sensitivity: p.sensitivity,
+          ...(p.type === "memory" ? { kind: p.kind } : {}),
+          ...(p.type === "thread" ? { decided: p.decided, open: p.open, next: p.next, assignee: p.assignee } : {}),
+        },
+        { agent: USER, ifVersion: current?.version ?? 0, confirmedBy: p.status === "confirmed" ? "user" : undefined },
+      );
+      return back({ ok: `Accepted proposed version of "${p.title}".` });
+    }
+    return back();
+  }
+  if (action === "undo-event") {
+    const recordId = String(form.get("recordId") ?? "");
+    const ver = Number(form.get("version") ?? "0");
+    const hist = await satchel.history(recordId);
+    const prev = [...hist].reverse().find((e) => (e.action === "create" || e.action === "update") && e.version < ver && e.record);
+    const current = await satchel.storage.get(recordId);
+    if (!prev?.record || !current || prev.record.type === "message") {
+      return back({ notice: "Nothing earlier to undo for that record." });
+    }
+    const r = prev.record;
+    await satchel.write(
+      {
+        id: r.id,
+        type: r.type,
+        title: r.title,
+        body: r.body,
+        status: r.status,
+        sensitivity: r.sensitivity,
+        ...(r.type === "memory" ? { kind: r.kind } : {}),
+        ...(r.type === "thread" ? { decided: r.decided, open: r.open, next: r.next, assignee: r.assignee } : {}),
+      },
+      { agent: USER, ifVersion: current.version, confirmedBy: r.status === "confirmed" ? "user" : undefined },
+    );
+    return back({ ok: `Undid change on "${r.title}" (restored v${prev.version}).` });
+  }
   const agent = agentId(String(form.get("agent") ?? "")) ?? "";
   const grant = manifest.grants.find((g) => g.agent === agent);
   if (!grant) return back({ notice: "That assistant isn't connected." });
@@ -700,7 +936,10 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
   return back();
 }
 
-const spaceForm = (vals: { space?: string; name?: string; invite?: string; error?: string } = {}, status = 200) =>
+const spaceForm = (
+  vals: { space?: string; name?: string; invite?: string; role?: "editor" | "reader"; signedIn?: boolean; error?: string } = {},
+  status = 200,
+) =>
   html(
     `<h1>Create a shared space</h1>
     <p class="lede">A shared space is a separate store that your assistants and the people you invite (and their assistants) can all use. Nothing from your own Satchel goes there unless you ask.</p>
@@ -710,7 +949,12 @@ const spaceForm = (vals: { space?: string; name?: string; invite?: string; error
       <label for="space">Space name</label><input id="space" name="space" required maxlength="60" placeholder="Home" value="${esc(vals.space ?? "")}">
       <label for="name">Your name, as others will see it</label><input id="name" name="name" required maxlength="60" value="${esc(vals.name ?? "")}">
       <label for="invite">Invite by email (comma separated)</label><input id="invite" name="invite" placeholder="alex@example.com" value="${esc(vals.invite ?? "")}">
-      <button>Sign in with Google and create</button>
+      <label for="role">Permission for invited people</label>
+      <select id="role" name="role" style="display:block;width:100%;font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:inherit;margin-top:4px">
+        <option value="editor"${vals.role !== "reader" ? " selected" : ""}>Editor — can read and write</option>
+        <option value="reader"${vals.role === "reader" ? " selected" : ""}>Reader — read-only</option>
+      </select>
+      <button>${vals.signedIn ? "Create shared space" : "Sign in with Google and create"}</button>
     </form>`,
     status,
   );
