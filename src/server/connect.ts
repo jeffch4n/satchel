@@ -234,7 +234,7 @@ const EMAIL = /^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+$/;
 const SHEET_ID = /^[A-Za-z0-9_-]{10,100}$/;
 const clean = (s: string | null, max = 60) => (s ?? "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, max);
 const clearCookie = [`${COOKIE}=; Path=/api/connect; HttpOnly; Secure; SameSite=Lax; Max-Age=0`];
-const clearSession = `${SESSION_COOKIE}=; Path=/api/connect; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+const clearSession = `${SESSION_COOKIE}=; Path=/api/connect; HttpOnly; Secure; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
 
 function sessionCookie(deps: ConnectDeps, refreshToken: string, spreadsheetId: string): string {
   const value = sealJson({ refreshToken, spreadsheetId, exp: Date.now() + SESSION_TTL_S * 1000 } satisfies Session, deps.key, SESSION_PREFIX);
@@ -597,10 +597,15 @@ const newGrant = (agent: string, label?: string): AgentGrant => ({
   ...(label ? { label } : {}),
 });
 
+const isAllowedOrigin = (req: Request, baseUrl: string): boolean => {
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+  return origin === new URL(baseUrl).origin || origin === new URL(req.url).origin;
+};
+
 /** Connect directly to Postgres or a GitHub repo — no Google account required. */
 async function directConnect(req: Request, deps: ConnectDeps): Promise<Response> {
-  const origin = req.headers.get("origin");
-  if (origin && origin !== new URL(deps.baseUrl).origin) return html(`<h1>Request refused</h1>`, 403);
+  if (!isAllowedOrigin(req, deps.baseUrl)) return html(`<h1>Request refused</h1>`, 403);
   const form = await req.formData();
   const backend = String(form.get("backend") ?? "");
   const agents = agentsFrom(form);
@@ -610,13 +615,13 @@ async function directConnect(req: Request, deps: ConnectDeps): Promise<Response>
     const rawUrl = String(form.get("url") ?? "").trim();
     const schema = clean(String(form.get("schema") ?? "satchel"), 60) || "satchel";
     if (!/^[a-z_][a-z0-9_]*$/.test(schema)) {
-      return pickerPage(deps.baseUrl, "Schema name must use lowercase letters, numbers, and underscores.");
+      return pickerPage(deps.baseUrl, "Schema name must use lowercase letters, numbers, and underscores.", "postgres");
     }
     let pgUrl: string;
     try {
       pgUrl = checkPostgresUrl(rawUrl);
     } catch (err) {
-      return pickerPage(deps.baseUrl, (err as Error).message);
+      return pickerPage(deps.baseUrl, (err as Error).message, "postgres");
     }
     target = { kind: "postgres", url: pgUrl, schema };
   } else if (backend === "github") {
@@ -625,7 +630,7 @@ async function directConnect(req: Request, deps: ConnectDeps): Promise<Response>
     const branch = clean(String(form.get("branch") ?? ""), 80) || undefined;
     const prefix = clean(String(form.get("prefix") ?? ""), 120) || undefined;
     const m = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(repoRaw);
-    if (!m || !token) return pickerPage(deps.baseUrl, "Enter a GitHub repository (owner/repo) and a personal access token.");
+    if (!m || !token) return pickerPage(deps.baseUrl, "Enter a GitHub repository (owner/repo) and a personal access token.", "github");
     target = { kind: "github", owner: m[1], repo: m[2], token, ...(branch ? { branch } : {}), ...(prefix ? { prefix } : {}) };
   } else {
     return pickerPage(deps.baseUrl, "Choose a storage backend.");
@@ -636,7 +641,11 @@ async function directConnect(req: Request, deps: ConnectDeps): Promise<Response>
     ({ adapter } = await openAny(deps, target));
     await adapter.init();
   } catch (err) {
-    return pickerPage(deps.baseUrl, `Couldn't connect to ${backend}: ${(err as Error).message}`);
+    return pickerPage(
+      deps.baseUrl,
+      `Couldn't connect to ${backend}: ${(err as Error).message}`,
+      backend === "postgres" || backend === "github" ? backend : "sheets",
+    );
   }
 
   const satchel = new Satchel(adapter);
@@ -694,34 +703,47 @@ function mintKey(deps: ConnectDeps, session: Session, grant: AgentGrant, storage
   );
 }
 
-function pickerPage(baseUrl: string, error = ""): Response {
+function pickerPage(baseUrl: string, error = "", activeBackend: "sheets" | "postgres" | "github" = "sheets"): Response {
   const endpoint = `${baseUrl}/api/mcp`;
+  const is = (b: "sheets" | "postgres" | "github") => activeBackend === b;
   return html(`
     <h1>Connect your assistants</h1>
-    <div class="callout ok"><p><strong>Connecting Claude, Cursor, or ChatGPT with Google?</strong> Skip this form. Add <code>${esc(endpoint)}</code> as a remote MCP server and sign in with Google when the browser opens. The assistant then shows up on <a href="/api/connect/manage">Your Satchel</a> under its own name.</p></div>
-    <p class="lede">Pick your storage below. Your context lives in storage <strong>you</strong> own — Google Sheets, Postgres, or a GitHub repo. Satchel never keeps a copy.</p>
+    <p class="lede">Pick where your Satchel lives. Your context stays in storage <strong>you</strong> own — Google Sheets, Postgres, or a GitHub repo. Satchel never keeps a copy.</p>
+    <div class="mcp-banner"><p><strong>Using Claude, Cursor, or ChatGPT with Google?</strong> Skip setup: add <code class="inline">${esc(endpoint)}</code> as a remote MCP server and sign in with Google when prompted, or open <a href="/api/connect/manage">Your Satchel</a>.</p></div>
     ${error ? `<div class="callout warn"><p>${esc(error)}</p></div>` : ""}
-    <h2>Option 1: Google Sheets</h2>
-    <form method="get" action="/api/connect" class="card">
-      ${agentPicker({ checked: SUGGESTED_AGENTS })}
-      <div class="callout">
-        <strong>What happens next</strong>
-        <ol>
-          <li>You sign in with Google. While Satchel is in testing, Google says it <em>hasn't verified this app</em>: choose <strong>Advanced</strong>, then <strong>Go to Satchel</strong>. Satchel can only open the files it creates.</li>
-          <li>Satchel makes a sheet called <em>Satchel</em> in your Drive, or reuses yours if you've signed in before.</li>
-          <li>You get step-by-step setup for each assistant, with copy buttons. You can come back to it any time.</li>
-        </ol>
-      </div>
-      <div class="primary-row"><button>Continue with Google</button><a href="/api/connect?action=manage">Already set up? Manage your assistants</a></div>
-    </form>
 
-    <h2>Option 2: Bring your own storage (no Google account needed)</h2>
-    <details class="agent">
-      <summary><h3>Postgres (Supabase, Neon, or self-hosted) <span class="badge">No Google login</span></h3></summary>
-      <div class="body">
-        <p class="small">Paste your Postgres connection string. Satchel creates its tables in the schema you pick and seals the URL inside your session and assistant keys.</p>
-        <form method="post" action="/api/connect">
+    <div data-switch-group>
+      <div class="switcher" role="tablist" aria-label="Choose storage backend">
+        <button type="button" class="switch-btn${is("sheets") ? " active" : ""}" role="tab" aria-selected="${is("sheets")}" data-switch-btn="sheets">
+          <span>Google Sheets</span><span class="switch-sub">Easiest · Drive file</span>
+        </button>
+        <button type="button" class="switch-btn${is("postgres") ? " active" : ""}" role="tab" aria-selected="${is("postgres")}" data-switch-btn="postgres">
+          <span>Postgres</span><span class="switch-sub">Supabase · Neon · Fast</span>
+        </button>
+        <button type="button" class="switch-btn${is("github") ? " active" : ""}" role="tab" aria-selected="${is("github")}" data-switch-btn="github">
+          <span>GitHub Repo</span><span class="switch-sub">Markdown · Git history</span>
+        </button>
+      </div>
+
+      <section class="switch-panel" data-switch-panel="sheets" role="tabpanel"${is("sheets") ? "" : " hidden"}>
+        <form method="get" action="/api/connect" class="card">
+          ${agentPicker({ checked: SUGGESTED_AGENTS })}
+          <div class="callout">
+            <strong>What happens next</strong>
+            <ol>
+              <li>You sign in with Google. While Satchel is in testing, Google says it <em>hasn't verified this app</em>: choose <strong>Advanced</strong>, then <strong>Go to Satchel</strong>. Satchel can only open the files it creates.</li>
+              <li>Satchel makes a sheet called <em>Satchel</em> in your Drive, or reuses yours if you've signed in before.</li>
+              <li>You get step-by-step setup for each assistant, with copy buttons. You can come back to it any time.</li>
+            </ol>
+          </div>
+          <div class="primary-row"><button>Continue with Google</button><a href="/api/connect?action=manage">Already set up? Manage your assistants</a></div>
+        </form>
+      </section>
+
+      <section class="switch-panel" data-switch-panel="postgres" role="tabpanel"${is("postgres") ? "" : " hidden"}>
+        <form method="post" action="/api/connect" class="card">
           <input type="hidden" name="backend" value="postgres">
+          <p class="small" style="margin-top:0">No Google account needed. Paste your Postgres connection string — Satchel creates its tables in your schema and seals the URL inside your session and assistant keys.</p>
           <label for="pg-url">Postgres connection URL</label>
           <input id="pg-url" name="url" required placeholder="postgres://user:pass@host:5432/dbname?sslmode=require">
           <label for="pg-schema">Schema <span class="muted">(default: satchel)</span></label>
@@ -729,15 +751,12 @@ function pickerPage(baseUrl: string, error = ""): Response {
           ${agentPicker({ checked: ["claude", "muse"] })}
           <div class="primary-row"><button>Connect Postgres</button></div>
         </form>
-      </div>
-    </details>
+      </section>
 
-    <details class="agent">
-      <summary><h3>GitHub Repo (Markdown + Git history) <span class="badge">No Google login</span></h3></summary>
-      <div class="body">
-        <p class="small">Store your Satchel as plain Markdown files in a private GitHub repo (Obsidian-friendly). Use a fine-grained Personal Access Token scoped to <strong>Contents: Read and write</strong> on that one repo.</p>
-        <form method="post" action="/api/connect">
+      <section class="switch-panel" data-switch-panel="github" role="tabpanel"${is("github") ? "" : " hidden"}>
+        <form method="post" action="/api/connect" class="card">
           <input type="hidden" name="backend" value="github">
+          <p class="small" style="margin-top:0">No Google account needed. Store your Satchel as plain Markdown files in a private GitHub repo (Obsidian-friendly). Use a fine-grained Personal Access Token scoped to <strong>Contents: Read and write</strong> on that one repo.</p>
           <label for="gh-repo">Repository (owner/repo)</label>
           <input id="gh-repo" name="repo" required placeholder="yourname/my-satchel">
           <label for="gh-token">GitHub Personal Access Token</label>
@@ -747,12 +766,13 @@ function pickerPage(baseUrl: string, error = ""): Response {
           ${agentPicker({ checked: ["claude", "muse"] })}
           <div class="primary-row"><button>Connect GitHub Repo</button></div>
         </form>
-      </div>
-    </details>`);
+      </section>
+    </div>`);
 }
 
-const signedOut = () =>
+const signedOut = (justSignedOut = false) =>
   html(`<h1>Sign in to manage your assistants</h1>
+    ${justSignedOut ? `<div class="callout ok"><p><strong>You've been signed out.</strong> Your session cookie was cleared.</p></div>` : ""}
     <p class="lede">For your safety, this page signs you out after an hour.</p>
     <div class="primary-row"><a href="/api/connect?action=manage"><button type="button">Sign in with Google</button></a><a href="/api/connect">Use Postgres, GitHub, or start setup</a></div>`);
 
@@ -784,9 +804,15 @@ async function openSession(
   return { satchel: new Satchel(adapter) };
 }
 
+function monogram(name: string): string {
+  const parts = name.trim().split(/[\s_-]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return (parts[0]?.slice(0, 2) || "?").toUpperCase();
+}
+
 async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Response> {
   const session = readSession(req, deps);
-  if (!session) return signedOut();
+  if (!session) return signedOut(url.searchParams.has("signedout"));
   let opened: { satchel: Satchel; google?: GoogleSession; moved?: MovedTo; movedTarget?: StorageTarget };
   try {
     opened = await openSession(deps, session);
@@ -836,8 +862,9 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
       const seen = lastSeen.get(grant.agent);
       const seenBadge = seen ? `<span class="badge ok">Active ${esc(relativeTime(seen))}</span>` : "";
       const signedIn = grant.oauthRefreshId ? `<span class="badge ok">Signed in</span>` : "";
+      const avatarCls = seen || grant.oauthRefreshId ? "avatar pine" : "avatar";
       return `<details class="agent" id="agent-${a}"${open ? " open" : ""}>
-        <summary><h3>${esc(guide.name)}<span class="badge${added.has(grant.agent) ? " new" : ""}">${added.has(grant.agent) ? "New" : guide.method === "paste" ? "Copy-paste" : "MCP"}</span>${signedIn}${seenBadge}</h3></summary>
+        <summary><div class="agent-head"><span class="${avatarCls}" aria-hidden="true">${esc(monogram(guide.name))}</span><h3>${esc(guide.name)}<span class="badge${added.has(grant.agent) ? " new" : ""}">${added.has(grant.agent) ? "New" : guide.method === "paste" ? "Copy-paste" : "MCP"}</span>${signedIn}${seenBadge}</h3></div></summary>
         <div class="body">
           ${guide.steps({ endpoint, key, urlOnly: `${endpoint}/${key}`, handoff, id: grant.agent })}
           <p class="access">${esc(accessText(grant))}</p>
@@ -867,9 +894,9 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
   const sheetUrl = isGoogleSession(session) ? `https://docs.google.com/spreadsheets/d/${esc(session.spreadsheetId)}` : "";
   const connected = manifest.grants.map((g) => g.agent);
 
-  // Shared spaces section (with members & owner remove controls)
+  // Shared spaces section (with visual cards, member pills & owner remove controls)
   const spaces = manifest.spaces ?? [];
-  const spaceRows = await Promise.all(
+  const spaceCards = await Promise.all(
     spaces.map(async (sp) => {
       const sealed = openTarget(sp.target, deps.key);
       let live = sealed;
@@ -877,21 +904,21 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
       let isOwner = false;
       if (sealed) {
         try {
-          const opened = await openLinked(deps, sealed, manifest.owner?.memberId);
-          if (opened.movedTarget) {
-            await satchel.linkSpace({ ...sp, target: opened.movedTarget }).catch(() => undefined);
-            live = openTarget(opened.movedTarget, deps.key) ?? live;
+          const openedSpace = await openLinked(deps, sealed, manifest.owner?.memberId);
+          if (openedSpace.movedTarget) {
+            await satchel.linkSpace({ ...sp, target: openedSpace.movedTarget }).catch(() => undefined);
+            live = openTarget(openedSpace.movedTarget, deps.key) ?? live;
           }
-          const sm = await opened.adapter.getManifest();
+          const sm = await openedSpace.adapter.getManifest();
           const meId = manifest.owner?.memberId;
           const members = sm?.members ?? [];
           isOwner = Boolean(meId && members.some((m) => m.memberId === meId && m.role === "owner"));
           if (members.length) {
-            membersHtml = `<div class="small" style="margin-top:6px">Members: ${members
+            membersHtml = `<div class="member-list">${members
               .map((m) => {
-                const label = `${esc(m.name)} (${esc(m.role)})`;
-                if (!isOwner || m.memberId === meId) return label;
-                return `${label} <details class="more" style="display:inline-block;margin:0 0 0 6px"><summary>Remove</summary>
+                const pill = `<span class="member-pill"><span class="member-init" aria-hidden="true">${esc(monogram(m.name))}</span><span>${esc(m.name)}</span><span class="member-role">${esc(m.role)}</span></span>`;
+                if (!isOwner || m.memberId === meId) return pill;
+                return `${pill}<details class="more" style="display:inline-block;margin:0"><summary>Remove</summary>
                   <form method="post" action="/api/connect/manage" style="margin-top:6px">
                     <input type="hidden" name="action" value="remove-member">
                     <input type="hidden" name="spaceId" value="${esc(sp.id)}">
@@ -901,7 +928,7 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
                   </form>
                 </details>`;
               })
-              .join(" · ")}</div>`;
+              .join("")}</div>`;
           }
         } catch {
           // Space temporarily unreachable; still render the link and leave button.
@@ -924,31 +951,32 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
                 </form>
               </details>`
             : "";
-      return `<div class="space-row">
-        <div style="flex:1;min-width:220px">
-          <strong>${esc(sp.name)}</strong> <span class="badge">${esc(sp.id)}</span>
-          ${membersHtml}
-          ${where}
-          ${joinUrl ? `<div style="margin-top:6px">${field("Invite link", joinUrl)}</div>` : ""}
+      const leaveBtn = !isOwner
+        ? `<details class="more" style="margin:0"><summary>Leave space</summary>
+            <form method="post" action="/api/connect/manage">
+              <input type="hidden" name="action" value="leave-space">
+              <input type="hidden" name="spaceId" value="${esc(sp.id)}">
+              <p class="small">Disconnects your assistants from ${esc(sp.name)}. Your own private Satchel is untouched.</p>
+              <button class="danger">Leave ${esc(sp.name)}</button>
+            </form>
+          </details>`
+        : "";
+      return `<div class="space-card">
+        <div class="space-card-head">
+          <div>
+            <strong>${esc(sp.name)}</strong> <span class="badge">${esc(sp.id)}</span>
+          </div>
+          ${leaveBtn}
         </div>
-        ${
-          !isOwner
-            ? `<details class="more"><summary>Leave space</summary>
-                <form method="post" action="/api/connect/manage">
-                  <input type="hidden" name="action" value="leave-space">
-                  <input type="hidden" name="spaceId" value="${esc(sp.id)}">
-                  <p class="small">Disconnects your assistants from ${esc(sp.name)}. Your own private Satchel is untouched.</p>
-                  <button class="danger">Leave ${esc(sp.name)}</button>
-                </form>
-              </details>`
-            : ""
-        }
+        ${membersHtml}
+        ${joinUrl ? `<div style="margin-top:10px">${field("Invite link", joinUrl)}</div>` : ""}
+        ${where}
       </div>`;
     }),
   );
-  const spacesHtml = spaceRows.length
-    ? `<div class="card">${spaceRows.join("")}</div>`
-    : `<p class="muted">No shared spaces yet. <a href="/api/connect/space">Create one</a> or <a href="/api/connect/join">join with an invite link</a>.</p>`;
+  const spacesHtml = spaceCards.length
+    ? spaceCards.join("")
+    : `<div class="card"><p class="muted" style="margin:0">No shared spaces yet. Create one to collaborate with family or teammates, or join with an invite link.</p></div>`;
 
   // Conflicts with 1-click inline resolution
   const conflictsHtml = openConflicts.length
@@ -1055,30 +1083,48 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
        </form>`
     : "";
 
+  const activeRecords = allRecords.filter((r) => !isCaptureSuggestion(r));
   const threads: ThreadRecord[] = [];
-  for (const r of allRecords) {
-    if (r.type === "thread" && !isCaptureSuggestion(r) && threads.length < 4) threads.push(r);
+  for (const r of activeRecords) {
+    if (r.type === "thread" && threads.length < 4) threads.push(r);
   }
-  const prefs = allRecords.filter((r) => r.type === "preference" && !isCaptureSuggestion(r)).slice(0, 8);
+  const prefs = activeRecords.filter((r) => r.type === "preference").slice(0, 12);
+  const memories = activeRecords.filter((r) => r.type === "memory").slice(0, 6);
   const contextHtml =
-    threads.length || prefs.length
+    threads.length || prefs.length || memories.length
       ? `<div class="context-grid">
           ${threads
             .map(
               (t) => `<div class="context-card">
                 <h4>${esc(t.title)}</h4>
-                ${t.decided.length ? `<ul>${t.decided.slice(0, 3).map((d) => `<li>${esc(d)}</li>`).join("")}</ul>` : ""}
+                ${
+                  t.decided.length
+                    ? `<div class="chip-group"><span class="chip-label decided">Decided</span><ul>${t.decided.slice(0, 3).map((d) => `<li>${esc(d)}</li>`).join("")}</ul></div>`
+                    : ""
+                }
+                ${
+                  t.open.length
+                    ? `<div class="chip-group"><span class="chip-label open">Open</span><ul>${t.open.slice(0, 2).map((o) => `<li>${esc(o)}</li>`).join("")}</ul></div>`
+                    : ""
+                }
                 ${t.next ? `<div class="next">Next: ${esc(t.next)}</div>` : ""}
               </div>`,
             )
             .join("")}
           ${
             prefs.length
-              ? `<div class="context-card"><h4>Preferences</h4><ul>${prefs.map((p) => `<li>${esc(p.title)}</li>`).join("")}</ul></div>`
+              ? `<div class="context-card"><h4>Preferences</h4><div class="pref-pills">${prefs
+                  .map((p) => `<span class="pref-pill${p.sensitivity === "private" ? " private" : ""}">${esc(p.title)}</span>`)
+                  .join("")}</div></div>`
+              : ""
+          }
+          ${
+            memories.length
+              ? `<div class="context-card"><h4>Recent memories</h4><ul>${memories.map((m) => `<li>${esc(m.title)}</li>`).join("")}</ul></div>`
               : ""
           }
         </div>`
-      : `<p class="muted">Nothing saved yet. Tell a connected assistant something about your preferences or current plans.</p>`;
+      : `<div class="card"><p class="muted" style="margin:0">Nothing saved yet. Use Quick add above, or tell a connected assistant something about your preferences or current plans.</p></div>`;
 
   const lede =
     session.kind === "postgres"
@@ -1088,6 +1134,16 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
         : moved
           ? `Everything your assistants share lives in your own database (${esc(moved.label ?? "Postgres")}), since ${esc(moved.at.slice(0, 10))}. <a href="${sheetUrl}" target="_blank" rel="noopener">Your old sheet</a> stays in your Drive as a backup, frozen at the move.`
           : `Everything your assistants share lives in <a href="${sheetUrl}" target="_blank" rel="noopener">your Satchel storage</a>, in your own Google Drive.`;
+
+  const storageBadge =
+    session.kind === "postgres"
+      ? `Postgres · ${postgresLabel(session.url, session.schema ?? "satchel")}`
+      : session.kind === "github"
+        ? `GitHub · ${session.owner}/${session.repo}`
+        : moved
+          ? `Postgres · ${moved.label ?? "Postgres"}`
+          : "Google Drive";
+
   const byId = new Map<string, ContextRecord>();
   for (const r of [...allRecords, ...retired]) byId.set(r.id, r);
   const retiredBy = new Map<string, { agent: string; at: string }>();
@@ -1127,51 +1183,115 @@ async function manage(req: Request, url: URL, deps: ConnectDeps): Promise<Respon
         .join("")}${retired.length > retiredRows.length ? `<p class="small">And ${retired.length - retiredRows.length} more in your storage.</p>` : ""}</div>`
     : `<p class="muted">Nothing superseded or forgotten. When an assistant replaces a fact, or forgets one, it shows up here and you can restore it.</p>`;
 
+  const attentionCount = openConflicts.length + suggestions.length;
+  const activeCount = activeRecords.length;
+  const defaultTab: "context" | "assistants" =
+    added.size > 0 || url.searchParams.has("welcome") || Boolean(show) ? "assistants" : "context";
+  const isTab = (t: "context" | "assistants" | "spaces" | "history") => defaultTab === t;
+
+  const statusStripHtml = `<div class="status-strip" aria-label="Satchel status">
+    <span class="stat-pill storage"><span class="stat-dot" aria-hidden="true"></span>${esc(storageBadge)}</span>
+    <button type="button" class="stat-pill" data-goto-tab="assistants">${manifest.grants.length} Assistant${manifest.grants.length === 1 ? "" : "s"}</button>
+    <button type="button" class="stat-pill" data-goto-tab="spaces">${spaces.length} Space${spaces.length === 1 ? "" : "s"}</button>
+    <button type="button" class="stat-pill" data-goto-tab="context">${activeCount} Active item${activeCount === 1 ? "" : "s"}</button>
+    ${
+      attentionCount > 0
+        ? `<button type="button" class="stat-pill warn" data-goto-tab="context"><span class="stat-dot" aria-hidden="true"></span>${attentionCount} to review</button>`
+        : ""
+    }
+  </div>`;
+
+  const quickAddHtml = `<form method="post" action="/api/connect/manage" class="quick-add">
+    <input type="hidden" name="action" value="quick-add">
+    <div class="quick-add-label"><span>Quick add to your Satchel</span><span class="small">Saved immediately for all assistants</span></div>
+    <div class="quick-row">
+      <select name="kind" aria-label="Item type">
+        <option value="preference">Preference</option>
+        <option value="memory">Memory</option>
+      </select>
+      <input name="text" required maxlength="400" placeholder="e.g. I'm vegetarian, Prefer window seats, Flying to Tokyo in May…">
+      <button type="submit">Save</button>
+    </div>
+  </form>`;
+
   return html(
     `<h1>Your Satchel</h1>
      <p class="lede">${lede}</p>
+     ${statusStripHtml}
      ${banner}
      ${okMsg ? `<div class="callout ok"><p>${esc(okMsg)}</p></div>` : ""}
      ${done ? `<div class="callout ok"><p>${esc(done)}</p></div>` : ""}
      ${notice ? `<div class="callout warn"><p>${esc(notice)}</p></div>` : ""}
-     ${isGoogleSession(session) ? storageSection(moved) : ""}
-     ${conflictsHtml}
-     ${suggestionsHtml}
-     ${firstSyncHtml}
-     <h2>Your assistants</h2>
-     ${cards.length ? cards.join("") : `<p class="muted">No assistants connected yet. Add one below.</p>`}
-     <h2>Shared spaces</h2>
-     ${spacesHtml}
-     <p class="small"><a href="/api/connect/space">Create a shared space</a> · <a href="/api/connect/join">Join with an invite link</a></p>
-     <h2>Active context</h2>
-     ${contextHtml}
-     <h2>No longer current</h2>
-     <p class="small">Superseded and forgotten records stay in your storage. Assistants don't see them. Restore one if you still want it.</p>
-     ${historyHtml}
-     <h2>Recent activity</h2>
-     ${activityHtml}
-     <h2>Add an assistant</h2>
-     <form method="post" action="/api/connect/manage" class="card">
-       <input type="hidden" name="action" value="add">
-       ${agentPicker({ exclude: connected })}
-       <div class="primary-row"><button>Connect</button></div>
-     </form>
-     <h2>More</h2>
-     <p><a href="/docs/">Read the docs</a> for tips, self-hosting, and troubleshooting.</p>
-     <p class="small">If you think a key leaked, use <strong>Replace key</strong> on that assistant. To stop every key at once, remove Satchel in your <a href="https://myaccount.google.com/connections" target="_blank" rel="noopener">Google account connections</a>.</p>`,
+
+     <div class="tabs" role="tablist" aria-label="Manage Satchel" data-tabs>
+       <button type="button" class="tab-btn${isTab("context") ? " active" : ""}" role="tab" aria-selected="${isTab("context")}" data-tab="context">
+         Context <span class="tab-count${attentionCount > 0 ? " warn" : ""}">${attentionCount > 0 ? attentionCount : activeCount}</span>
+       </button>
+       <button type="button" class="tab-btn${isTab("assistants") ? " active" : ""}" role="tab" aria-selected="${isTab("assistants")}" data-tab="assistants">
+         Assistants <span class="tab-count">${manifest.grants.length}</span>
+       </button>
+       <button type="button" class="tab-btn${isTab("spaces") ? " active" : ""}" role="tab" aria-selected="${isTab("spaces")}" data-tab="spaces">
+         Shared Spaces <span class="tab-count">${spaces.length}</span>
+       </button>
+       <button type="button" class="tab-btn${isTab("history") ? " active" : ""}" role="tab" aria-selected="${isTab("history")}" data-tab="history">
+         History &amp; Storage${retired.length ? ` <span class="tab-count">${retired.length}</span>` : ""}
+       </button>
+     </div>
+
+     <section class="tab-panel" data-panel="context" role="tabpanel"${isTab("context") ? "" : " hidden"}>
+       ${conflictsHtml}
+       ${suggestionsHtml}
+       ${firstSyncHtml}
+       ${quickAddHtml}
+       <h2>Active context</h2>
+       ${contextHtml}
+     </section>
+
+     <section class="tab-panel" data-panel="assistants" role="tabpanel"${isTab("assistants") ? "" : " hidden"}>
+       <h2>Your assistants</h2>
+       ${cards.length ? cards.join("") : `<p class="muted">No assistants connected yet. Add one below.</p>`}
+       <h2>Add an assistant</h2>
+       <form method="post" action="/api/connect/manage" class="card">
+         <input type="hidden" name="action" value="add">
+         ${agentPicker({ exclude: connected })}
+         <div class="primary-row"><button>Connect</button></div>
+       </form>
+     </section>
+
+     <section class="tab-panel" data-panel="spaces" role="tabpanel"${isTab("spaces") ? "" : " hidden"}>
+       <div class="section-head">
+         <h2>Shared spaces</h2>
+         <div class="section-actions">
+           <a class="pill-link primary" href="/api/connect/space">+ Create space</a>
+           <a class="pill-link" href="/api/connect/join">Join invite</a>
+         </div>
+       </div>
+       ${spacesHtml}
+     </section>
+
+     <section class="tab-panel" data-panel="history" role="tabpanel"${isTab("history") ? "" : " hidden"}>
+       <h2>Recent activity</h2>
+       ${activityHtml}
+       <h2>No longer current</h2>
+       <p class="small">Superseded and forgotten records stay in your storage. Assistants don't see them. Restore one if you still want it.</p>
+       ${historyHtml}
+       ${isGoogleSession(session) ? storageSection(moved) : ""}
+       <h2>More</h2>
+       <p><a href="/docs/">Read the docs</a> for tips, self-hosting, and troubleshooting.</p>
+       <p class="small">If you think a key leaked, use <strong>Replace key</strong> on that assistant. To stop every key at once, remove Satchel in your <a href="https://myaccount.google.com/connections" target="_blank" rel="noopener">Google account connections</a>.</p>
+     </section>`,
     200,
     [],
-    `<form method="post" action="/api/connect/manage"><input type="hidden" name="action" value="signout"><button>Sign out</button></form>`,
+    `<form method="post" action="/api/connect/manage"><input type="hidden" name="action" value="signout"><button type="submit">Sign out</button></form>`,
   );
 }
 
 async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> {
   // SameSite=Lax keeps the session cookie off cross-site posts; refuse a foreign Origin too.
-  const origin = req.headers.get("origin");
-  if (origin && origin !== new URL(deps.baseUrl).origin) return html(`<h1>Request refused</h1>`, 403);
+  if (!isAllowedOrigin(req, deps.baseUrl)) return html(`<h1>Request refused</h1>`, 403);
   const form = await req.formData();
   const action = String(form.get("action") ?? "");
-  if (action === "signout") return redirect("/", [clearSession]);
+  if (action === "signout") return redirect("/api/connect/manage?signedout=1", [clearSession]);
   const session = readSession(req, deps);
   if (!session) return signedOut();
   let opened: { satchel: Satchel; google?: GoogleSession };
@@ -1182,42 +1302,62 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
   }
   const { satchel, google } = opened;
   const manifest = await satchel.manifest();
-  const back = (q: Record<string, string> = {}) => redirect(`/api/connect/manage${Object.keys(q).length ? `?${new URLSearchParams(q)}` : ""}${q.show ? `#agent-${q.show}` : ""}`);
+  const back = (q: Record<string, string> = {}, hash = "") => {
+    const frag = q.show ? `#agent-${q.show}` : hash ? `#${hash}` : "";
+    return redirect(`/api/connect/manage${Object.keys(q).length ? `?${new URLSearchParams(q)}` : ""}${frag}`);
+  };
+
+  if (action === "quick-add") {
+    const text = clean(String(form.get("text") ?? ""), 400);
+    const rawKind = String(form.get("kind") ?? "preference");
+    const type = rawKind === "memory" ? "memory" : "preference";
+    if (!text) return back({ notice: "Type something to save to your Satchel." }, "context");
+    const sensitivity = textLooksPrivate(text) ? ("private" as const) : ("normal" as const);
+    const title = text.length > 80 ? `${text.slice(0, 77)}…` : text;
+    const body = text.length > 80 ? text : undefined;
+    await satchel.write(
+      type === "memory"
+        ? { type: "memory", kind: "semantic", title, ...(body ? { body } : {}), status: "confirmed", sensitivity }
+        : { type: "preference", title, ...(body ? { body } : {}), status: "confirmed", sensitivity },
+      { agent: USER, confirmedBy: "user" },
+    );
+    return back({ ok: `Saved ${type}: "${title}".` }, "context");
+  }
 
   if (action === "add") {
     const agents = agentsFrom(form).filter((a) => !manifest.grants.some((g) => g.agent === a));
-    if (!agents.length) return back({ notice: "Pick an assistant that isn't connected yet." });
+    if (!agents.length) return back({ notice: "Pick an assistant that isn't connected yet." }, "assistants");
     for (const a of agents) await satchel.grant(newGrant(a));
-    return back({ added: agents.join(",") });
+    return back({ added: agents.join(",") }, "assistants");
   }
   if (action === "move") {
-    if (!google || !isGoogleSession(session)) return back({ notice: "Already using direct storage." });
+    if (!google || !isGoogleSession(session)) return back({ notice: "Already using direct storage." }, "history");
     return moveAction(form, deps, google, session);
   }
   if (action === "move-space") {
-    if (!google || !isGoogleSession(session)) return back({ notice: "Move to Postgres applies to Google Sheets spaces." });
+    if (!google || !isGoogleSession(session)) return back({ notice: "Move to Postgres applies to Google Sheets spaces." }, "spaces");
     return moveSpaceAction(form, deps, google, session);
   }
   if (action === "leave-space") {
     const spaceId = String(form.get("spaceId") ?? "");
     const link = (manifest.spaces ?? []).find((s) => s.id === spaceId);
-    if (!link) return back({ notice: "That shared space isn't linked anymore." });
+    if (!link) return back({ notice: "That shared space isn't linked anymore." }, "spaces");
     await leaveSpace({
       priv: satchel,
       spaceId,
       key: deps.key,
       openSpace: async (target) => (await openAny(deps, target)).adapter,
     });
-    return back({ ok: `Left "${link.name}". Your private Satchel is untouched.` });
+    return back({ ok: `Left "${link.name}". Your private Satchel is untouched.` }, "spaces");
   }
   if (action === "remove-member") {
     const spaceId = String(form.get("spaceId") ?? "");
     const memberId = String(form.get("memberId") ?? "");
     const email = clean(String(form.get("email") ?? ""), 120);
     const link = (manifest.spaces ?? []).find((s) => s.id === spaceId);
-    if (!link) return back({ notice: "That shared space isn't linked anymore." });
+    if (!link) return back({ notice: "That shared space isn't linked anymore." }, "spaces");
     const target = openTarget(link.target, deps.key);
-    if (!target) return back({ notice: "That space's access can't be read. Join it again." });
+    if (!target) return back({ notice: "That space's access can't be read. Join it again." }, "spaces");
     const opened = await openLinked(deps, target, manifest.owner?.memberId);
     if (opened.movedTarget) await satchel.linkSpace({ ...link, target: opened.movedTarget }).catch(() => undefined);
     const shared = new Satchel(opened.adapter);
@@ -1228,7 +1368,7 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
         driveNote = " (Couldn't revoke Google Drive sharing automatically — remove them in Drive too.)";
       });
     }
-    return back({ ok: `Removed member from "${link.name}".${driveNote}` });
+    return back({ ok: `Removed member from "${link.name}".${driveNote}` }, "spaces");
   }
   if (action === "resolve-conflict") {
     const recordId = String(form.get("recordId") ?? "");
@@ -1236,14 +1376,14 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
     const conflictAt = String(form.get("conflictAt") ?? "");
     const current = await satchel.storage.get(recordId);
     if (choice === "current") {
-      if (!current || current.type === "message") return back({ notice: "Conflict is already resolved." });
+      if (!current || current.type === "message") return back({ notice: "Conflict is already resolved." }, "context");
       await satchel.write({ id: current.id, type: current.type, title: current.title }, { agent: USER, ifVersion: current.version });
-      return back({ ok: `Kept current version of "${current.title}".` });
+      return back({ ok: `Kept current version of "${current.title}".` }, "context");
     }
     if (choice === "proposed") {
       const open = await satchel.conflicts();
       const match = open.find((c) => c.proposed.id === recordId && (!conflictAt || c.at === conflictAt));
-      if (!match || match.proposed.type === "message") return back({ notice: "Conflict is already resolved." });
+      if (!match || match.proposed.type === "message") return back({ notice: "Conflict is already resolved." }, "context");
       const p = match.proposed;
       await satchel.write(
         {
@@ -1258,9 +1398,9 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
         },
         { agent: USER, ifVersion: current?.version ?? 0, confirmedBy: p.status === "confirmed" ? "user" : undefined },
       );
-      return back({ ok: `Accepted proposed version of "${p.title}".` });
+      return back({ ok: `Accepted proposed version of "${p.title}".` }, "context");
     }
-    return back();
+    return back({}, "context");
   }
   if (action === "restore") {
     const recordId = String(form.get("recordId") ?? "");
@@ -1268,22 +1408,22 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
     try {
       const result = await satchel.restore(recordId, { agent: USER, ifVersion: ver });
       const again = result.status === "replayed" ? "Already restored" : "Restored";
-      return back({ ok: `${again} "${result.record.title}". Assistants can see it again.` });
+      return back({ ok: `${again} "${result.record.title}". Assistants can see it again.` }, "history");
     } catch (err) {
-      if (err instanceof ValidationError) return back({ notice: err.message });
-      if (err instanceof VersionConflictError) return back({ notice: "That record changed. Refresh and try again." });
+      if (err instanceof ValidationError) return back({ notice: err.message }, "history");
+      if (err instanceof VersionConflictError) return back({ notice: "That record changed. Refresh and try again." }, "history");
       throw err;
     }
   }
   if (action === "review-suggestions") {
     const decision = String(form.get("decision") ?? "");
-    if (decision !== "confirm" && decision !== "dismiss") return back();
+    if (decision !== "confirm" && decision !== "dismiss") return back({}, "context");
     const ids = form.getAll("ids").map((value) => String(value)).filter(Boolean);
-    if (!ids.length) return back({ notice: "Select at least one suggestion." });
+    if (!ids.length) return back({ notice: "Select at least one suggestion." }, "context");
     const result = await reviewSuggestions(satchel, ids, decision);
     const verb = decision === "confirm" ? "Confirmed" : "Dismissed";
     const extra = result.skipped.length ? ` ${result.skipped.length} left unchanged.` : "";
-    return back({ ok: `${verb} ${result.done.length} suggestion${result.done.length === 1 ? "" : "s"}.${extra}` });
+    return back({ ok: `${verb} ${result.done.length} suggestion${result.done.length === 1 ? "" : "s"}.${extra}` }, "context");
   }
   if (action === "undo-event") {
     const recordId = String(form.get("recordId") ?? "");
@@ -1292,7 +1432,7 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
     const prev = [...hist].reverse().find((e) => (e.action === "create" || e.action === "update") && e.version < ver && e.record);
     const current = await satchel.storage.get(recordId);
     if (!prev?.record || !current || prev.record.type === "message") {
-      return back({ notice: "Nothing earlier to undo for that record." });
+      return back({ notice: "Nothing earlier to undo for that record." }, "history");
     }
     const r = prev.record;
     try {
@@ -1310,15 +1450,15 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
         { agent: USER, ifVersion: current.version, confirmedBy: r.status === "confirmed" ? "user" : undefined },
       );
     } catch (err) {
-      if (err instanceof ValidationError) return back({ notice: err.message });
-      if (err instanceof VersionConflictError) return back({ notice: "That record changed. Refresh and try again." });
+      if (err instanceof ValidationError) return back({ notice: err.message }, "history");
+      if (err instanceof VersionConflictError) return back({ notice: "That record changed. Refresh and try again." }, "history");
       throw err;
     }
-    return back({ ok: `Undid change on "${r.title}" (restored v${prev.version}).` });
+    return back({ ok: `Undid change on "${r.title}" (restored v${prev.version}).` }, "history");
   }
   const agent = agentId(String(form.get("agent") ?? "")) ?? "";
   const grant = manifest.grants.find((g) => g.agent === agent);
-  if (!grant) return back({ notice: "That assistant isn't connected." });
+  if (!grant) return back({ notice: "That assistant isn't connected." }, "assistants");
   const name = grant.label || agentName(agent);
   if (action === "replace") {
     await satchel.grant({ ...grant, tokenId: newKeyId() });
@@ -1326,7 +1466,7 @@ async function manageAction(req: Request, deps: ConnectDeps): Promise<Response> 
   }
   if (action === "disconnect") {
     await satchel.revoke(agent);
-    return back({ ok: `${name} is disconnected. What it saved is still in your storage.` });
+    return back({ ok: `${name} is disconnected. What it saved is still in your storage.` }, "assistants");
   }
   if (action === "note") {
     const text = String(form.get("text") ?? "").trim().slice(0, 4000);
